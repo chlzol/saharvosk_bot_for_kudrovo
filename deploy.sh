@@ -214,10 +214,53 @@ else
     exit 1
 fi
 
+# 10. Установка и настройка HTTPS-прокси Caddy (:443 -> 127.0.0.1:8080) для вебхуков YCLIENTS
+echo "🔐 Настройка HTTPS-прокси Caddy (103.118.210.6.sslip.io:443 -> 127.0.0.1:8080)..."
+if ! command -v caddy >/dev/null 2>&1; then
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+    chmod 644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update -y
+    apt-get install -y caddy
+fi
+
+mkdir -p /etc/caddy
+cat > /etc/caddy/Caddyfile << 'EOF'
+103.118.210.6.sslip.io {
+	@bot_webhook {
+		path /yclients/webhook /yclients/webhook/* /health
+	}
+	handle @bot_webhook {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		respond 404
+	}
+}
+EOF
+chmod 644 /etc/caddy/Caddyfile
+
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null || true
+    ufw allow 443/tcp >/dev/null || true
+    echo "✓ Порты 80/tcp и 443/tcp открыты в UFW"
+fi
+
+caddy validate --config /etc/caddy/Caddyfile
+systemctl enable caddy
+systemctl restart caddy
+if systemctl is-active --quiet caddy; then
+    echo "✅ Caddy HTTPS-прокси запущен и слушает :443!"
+else
+    echo "⚠️ Caddy не запустился. Проверьте: journalctl -u caddy -n 30 --no-pager"
+fi
+
 echo "=========================================================="
 echo "🎉 Развертывание завершено!"
 echo "Полезные команды:"
 echo "  • Статус сервиса: systemctl status ${SERVICE_NAME}"
 echo "  • Логи в реальном времени: journalctl -u ${SERVICE_NAME} -f"
+echo "  • Логи Caddy: journalctl -u caddy -f"
 echo "  • Ручной бэкап БД: ${BACKUP_SCRIPT}"
 echo "=========================================================="

@@ -23,3 +23,7 @@ class SupportState(StatesGroup):
 
 class ReviewState(StatesGroup):
     entering_feedback = State()
+
+
+class ProfileState(StatesGroup):
+    linking_phone = State()

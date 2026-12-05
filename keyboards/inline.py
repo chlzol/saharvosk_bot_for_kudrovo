@@ -365,12 +365,20 @@ def reminder_24h_kb(appointment_id: int, is_confirmed: bool = False) -> InlineKe
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def repeat_booking_kb(has_past_visit: bool = False) -> InlineKeyboardMarkup:
+def repeat_booking_kb(has_past_visit: bool = False, show_link_phone: bool = False) -> InlineKeyboardMarkup:
     buttons = []
     if has_past_visit:
         buttons.append([InlineKeyboardButton(text="🔄 Повторить прошлый визит", callback_data="repeat_last_visit")])
     buttons.append([InlineKeyboardButton(text="💅 Записаться онлайн", callback_data="start_new_booking")])
+    if show_link_phone:
+        buttons.append([InlineKeyboardButton(text="📱 Привязать номер телефона", callback_data="link_phone:start")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def link_phone_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📱 Привязать номер телефона", callback_data="link_phone:start")]
+    ])
 
 
 def price_branches_kb(branches: dict) -> InlineKeyboardMarkup:

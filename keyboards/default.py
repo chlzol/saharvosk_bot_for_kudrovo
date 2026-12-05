@@ -26,10 +26,10 @@ def get_main_keyboard(has_past_visit: bool = False) -> ReplyKeyboardMarkup:
         input_field_placeholder="Выберите нужный раздел меню..."
     )
 
-def get_phone_keyboard() -> ReplyKeyboardMarkup:
+def get_phone_keyboard(cancel_text: str = "❌ Отменить запись") -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton(text="📱 Отправить мой номер телефона", request_contact=True)],
-        [KeyboardButton(text="❌ Отменить запись")]
+        [KeyboardButton(text=cancel_text)]
     ]
     return ReplyKeyboardMarkup(
         keyboard=keyboard,

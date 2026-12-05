@@ -1,6 +1,8 @@
 import asyncio
 import hmac
+import json
 import logging
+import urllib.parse
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 import config
@@ -29,12 +31,68 @@ async def _safe_process_webhook(payload: dict, bot: Bot):
         logging.exception("Необработанная ошибка при обработке вебхука YCLIENTS: %s", e)
 
 
+def _extract_client_ip(request: web.Request) -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    return forwarded or real_ip or getattr(request, "remote", None) or "unknown"
+
+
+async def _parse_webhook_payload(request: web.Request) -> tuple[dict | None, int]:
+    """Читает тело запроса как JSON или URL-encoded form/JSON-строку независимо от Content-Type."""
+    raw_bytes = await request.read()
+    raw_len = len(raw_bytes)
+    if not raw_bytes:
+        return None, 0
+
+    raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return None, raw_len
+
+    try:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, str):
+            parsed = json.loads(parsed)
+        if isinstance(parsed, dict) and parsed:
+            return parsed, raw_len
+    except Exception:
+        pass
+
+    # Fallback для application/x-www-form-urlencoded (включая нестандартный Content-Type или обёрнутый JSON)
+    ct = (request.content_type or "").lower()
+    if ct in ("application/x-www-form-urlencoded", "multipart/form-data", "text/plain", "application/octet-stream", ""):
+        form_dict: dict[str, object] = {}
+        try:
+            if ct == "multipart/form-data":
+                post_data = await request.post()
+                form_dict = {k: v for k, v in post_data.items() if isinstance(v, str)}
+            else:
+                qs = urllib.parse.parse_qs(raw_text, keep_blank_values=False)
+                form_dict = {k: v[0] for k, v in qs.items() if v}
+        except Exception:
+            form_dict = {}
+
+        if form_dict:
+            for key in ("payload", "data"):
+                raw_inner = form_dict.get(key)
+                if isinstance(raw_inner, str) and raw_inner.strip().startswith("{"):
+                    try:
+                        inner = json.loads(raw_inner)
+                        if isinstance(inner, dict) and inner:
+                            return inner, raw_len
+                    except Exception:
+                        pass
+            return form_dict, raw_len
+
+    return None, raw_len
+
+
 async def yclients_webhook_handler(request: web.Request) -> web.Response:
     """
     Приём вебхуков от YCLIENTS.
     Проверяет секретный токен через hmac.compare_digest, моментально возвращает 200 OK
     и запускает обработку события в фоновом таске с защитой от сборщика мусора.
     """
+    client_ip = _extract_client_ip(request)
     secret = (
         request.match_info.get("secret")
         or request.query.get("secret")
@@ -43,20 +101,35 @@ async def yclients_webhook_handler(request: web.Request) -> web.Response:
     expected_secret = config.YCLIENTS_WEBHOOK_SECRET
     if not expected_secret or not secret or not hmac.compare_digest(str(secret), str(expected_secret)):
         webhook_handler.record_webhook_auth_rejected()
+        reason = "secret not configured" if not expected_secret else ("missing secret" if not secret else "invalid secret")
+        logging.warning("Webhook %s from %s -> 403 Forbidden (%s)", request.method, client_ip, reason)
         return web.Response(status=403, text="Forbidden")
 
     try:
-        payload = await request.json()
-        if not isinstance(payload, dict):
-            return web.Response(status=400, text="Bad Request")
-    except Exception:
-        try:
-            post_data = await request.post()
-            if not post_data:
-                return web.Response(status=400, text="Bad Request")
-            payload = dict(post_data)
-        except Exception:
-            return web.Response(status=400, text="Bad Request")
+        payload, raw_len = await _parse_webhook_payload(request)
+    except Exception as e:
+        webhook_handler.record_webhook_error()
+        logging.warning("Webhook %s from %s -> 400 Bad Request (read error: %s)", request.method, client_ip, e)
+        return web.Response(status=400, text="Bad Request")
+
+    if not payload:
+        webhook_handler.record_webhook_error()
+        logging.warning(
+            "Webhook %s from %s -> 400 Bad Request (invalid payload, content_type=%s, len=%d)",
+            request.method,
+            client_ip,
+            request.content_type,
+            raw_len,
+        )
+        return web.Response(status=400, text="Bad Request")
+
+    logging.info(
+        "Webhook %s from %s -> 200 OK (resource=%s, status=%s)",
+        request.method,
+        client_ip,
+        payload.get("resource", "?"),
+        payload.get("status", "auto"),
+    )
 
     bot: Bot = request.app["bot"]
     task = asyncio.create_task(_safe_process_webhook(payload, bot))

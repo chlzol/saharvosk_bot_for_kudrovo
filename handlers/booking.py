@@ -15,7 +15,7 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
 
-from states.booking import BookingState, ReviewState
+from states.booking import BookingState, ReviewState, ProfileState
 from services import booking_service as bs
 from services import yclients_api
 from services import calendar_helper as ch
@@ -607,14 +607,22 @@ async def show_my_appointments(message: Message, state: FSMContext):
     if not await ensure_user_consent(message):
         return
     await state.clear()
-    appointments = await db.get_user_active_appointments(message.from_user.id)
+    uid = message.from_user.id
+    user_phone = await db.get_user_phone(uid)
+    appointments = await db.get_user_active_appointments(uid)
     if not appointments:
-        has_past = await db.has_completed_appointments(message.from_user.id)
+        has_past = await db.has_completed_appointments(uid)
         await db.render_step(
             message,
             "my_apps_empty",
-            reply_markup=ikb.repeat_booking_kb(has_past_visit=has_past)
+            reply_markup=ikb.repeat_booking_kb(has_past_visit=has_past, show_link_phone=not bool(user_phone))
         )
+        if not user_phone:
+            await message.answer(
+                "📱 **Номер телефона ещё не привязан**\n"
+                "Нажмите **«📱 Привязать номер телефона»** выше — это подтянет записи, оформленные через администратора или сайт, и включит уведомления в Telegram.",
+                parse_mode="Markdown",
+            )
         return
 
     for app in appointments:
@@ -654,6 +662,89 @@ async def show_my_appointments(message: Message, state: FSMContext):
             visit_time=app["visit_time"],
             price=price_display
         )
+
+    if not user_phone:
+        await message.answer(
+            "📱 **Номер телефона ещё не привязан**\n"
+            "Привяжите свой номер, чтобы видеть записи, оформленные через администратора или сайт, и получать уведомления в Telegram 👇",
+            reply_markup=ikb.link_phone_kb(),
+            parse_mode="Markdown",
+        )
+
+
+@router.callback_query(F.data == "link_phone:start")
+async def cb_start_link_phone(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(ProfileState.linking_phone)
+    await db.render_step(
+        call.message,
+        "link_phone_prompt",
+        reply_markup=get_phone_keyboard(cancel_text="❌ Отмена привязки"),
+    )
+    await call.answer()
+
+
+@router.message(ProfileState.linking_phone, F.text == "❌ Отмена привязки")
+async def cancel_link_phone_text(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Привязка номера отменена. Вы вернулись в главное меню **Sahar&Vosk**.",
+        reply_markup=await _get_main_kb_for(message.from_user.id),
+        parse_mode="Markdown",
+    )
+
+
+@router.message(
+    ProfileState.linking_phone,
+    F.contact | (F.text & ~F.text.in_(MAIN_MENU_BUTTONS) & ~F.text.startswith("/")),
+)
+async def process_link_phone(message: Message, state: FSMContext):
+    raw_phone = message.contact.phone_number if message.contact else (message.text or "").strip()
+    phone = _normalize_phone(raw_phone)
+    if not phone:
+        await message.answer(
+            "⚠️ Пожалуйста, введите корректный номер телефона (например, `+79991234567`) или нажмите кнопку «📱 Отправить мой номер телефона» ниже.",
+            parse_mode="Markdown",
+        )
+        return
+
+    uid = message.from_user.id
+    linked_phone, linked_ids = await db.link_user_phone_and_appointments(
+        uid,
+        phone,
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+    )
+    if not linked_phone:
+        await message.answer("⚠️ Не удалось распознать номер телефона. Попробуйте ещё раз.")
+        return
+
+    for app_id in linked_ids:
+        try:
+            await schedule_appointment_reminders(message.bot, app_id)
+        except Exception as e:
+            logging.warning(f"Не удалось перепланировать напоминания для привязанной записи #{app_id}: {e}")
+
+    await state.clear()
+    linked_note = (
+        f" Найдено и привязано активных записей: **{len(linked_ids)}**."
+        if linked_ids
+        else " Теперь все ваши будущие записи из студии автоматически появятся здесь с уведомлениями в Telegram."
+    )
+    await message.answer(
+        f"✓ Номер `{linked_phone}` успешно привязан!{linked_note}",
+        reply_markup=await _get_main_kb_for(uid),
+        parse_mode="Markdown",
+    )
+    await show_my_appointments(message, state)
+
+
+@router.message(ProfileState.linking_phone, ~F.contact & ~F.text)
+async def process_link_phone_unsupported(message: Message):
+    await message.answer(
+        "⚠️ Пожалуйста, нажмите кнопку «📱 Отправить мой номер телефона» или введите номер текстом (например, `+79991234567`).",
+        parse_mode="Markdown",
+    )
 
 
 @router.callback_query(F.data.startswith("confirm_visit:"))

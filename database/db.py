@@ -164,6 +164,17 @@ BASE_STEPS = {
         ),
         "hints": "Переменных нет"
     },
+    "link_phone_prompt": {
+        "group": "menu",
+        "title": "📱 Привязка номера телефона",
+        "text": (
+            "📱 **Привязка номера телефона · Sahar&Vosk**\n"
+            "──────────────\n"
+            "Нажмите кнопку **«📱 Отправить мой номер телефона»** внизу экрана или введите номер текстом (например, `+79991234567`).\n\n"
+            "Мы автоматически подтянем записи, оформленные через администратора или сайт, и включим уведомления в Telegram."
+        ),
+        "hints": "Переменных нет"
+    },
     "my_apps_card": {
         "group": "menu",
         "title": "📋 Мои записи (карточка активной записи)",
@@ -535,6 +546,47 @@ BASE_STEPS = {
             "До скорой встречи!"
         ),
         "hints": "{client_name}, {branch_title}, {address}, {service_title}, {master_name}, {visit_date}, {visit_time}"
+    },
+    "max_record_created": {
+        "group": "memos",
+        "title": "💬 MAX: Уведомление о создании записи",
+        "text": (
+            "Ваш визит забронирован · Sahar&Vosk\n\n"
+            "Здравствуйте, {client_name}!\n"
+            "Студия: Sahar&Vosk · {branch_title} ({address})\n"
+            "Услуги: {services_list}\n"
+            "Специалист: {master_name}\n"
+            "Дата и время: {visit_date} в {visit_time}\n"
+            "Длительность: ~{total_duration} мин.\n"
+            "Стоимость: {total_price}\n\n"
+            "Мы напомним о визите за 24 часа и за 1 час до начала. Телефон студии: +7 (812) 988-98-53"
+        ),
+        "hints": "{client_name}, {branch_title}, {address}, {services_list}, {master_name}, {visit_date}, {visit_time}, {total_duration}, {total_price}"
+    },
+    "max_record_updated": {
+        "group": "memos",
+        "title": "💬 MAX: Уведомление о переносе / изменении записи",
+        "text": (
+            "Параметры визита обновлены · Sahar&Vosk\n\n"
+            "{client_name}, детали вашей записи были изменены администратором студии:\n"
+            "Студия: Sahar&Vosk · {branch_title}\n"
+            "Услуги: {services_list}\n"
+            "Специалист: {master_name}\n"
+            "Новая дата и время: {visit_date} в {visit_time}\n\n"
+            "Напоминания обновлены автоматически. Ждём вас!"
+        ),
+        "hints": "{client_name}, {branch_title}, {services_list}, {master_name}, {visit_date}, {visit_time}"
+    },
+    "max_record_cancelled": {
+        "group": "memos",
+        "title": "💬 MAX: Уведомление об отмене записи",
+        "text": (
+            "Визит отменён · Sahar&Vosk\n\n"
+            "{client_name}, ваша запись в студию Sahar&Vosk · {branch_title} на {visit_date} в {visit_time} "
+            "(специалист {master_name}) была отменена.\n\n"
+            "Если нужно подобрать другое время, позвоните нам: +7 (812) 988-98-53."
+        ),
+        "hints": "{client_name}, {branch_title}, {visit_date}, {visit_time}, {master_name}"
     },
     "rem_repeat": {
         "group": "memos",
@@ -1165,6 +1217,59 @@ async def get_user_phone(telegram_id: int) -> str | None:
         cur = await db.execute("SELECT phone FROM users WHERE telegram_id = ?", (telegram_id,))
         row = await cur.fetchone()
         return row[0] if row and row[0] else None
+
+
+async def link_user_phone_and_appointments(
+    telegram_id: int,
+    raw_phone: str,
+    username: str | None = None,
+    first_name: str | None = None,
+) -> tuple[str | None, list[int]]:
+    """
+    Сохраняет нормализованный номер телефона в users.phone и автоматически
+    привязывает к telegram_id все активные MAX-only записи (telegram_id IS NULL / <= 0)
+    с совпадающим номером телефона (по последним 10 цифрам).
+    Возвращает (phone_e164, list_of_linked_appointment_ids).
+    """
+    phone_e164 = normalize_client_phone(raw_phone)
+    if not phone_e164:
+        return None, []
+    digits = re.sub(r"\D", "", phone_e164)
+    if len(digits) < 10:
+        return None, []
+    target_last10 = digits[-10:]
+    now = now_msk().isoformat(timespec="seconds")
+
+    async with _connect() as db:
+        await db.execute("""
+            INSERT INTO users (telegram_id, username, first_name, phone, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                phone = excluded.phone,
+                username = COALESCE(excluded.username, users.username),
+                first_name = COALESCE(excluded.first_name, users.first_name)
+        """, (telegram_id, username, first_name, phone_e164, now))
+
+        cur = await db.execute("""
+            SELECT id, phone, client_phone
+            FROM appointments
+            WHERE status = 'active' AND (telegram_id IS NULL OR telegram_id <= 0)
+        """)
+        rows = await cur.fetchall()
+        linked_ids: list[int] = []
+        for app_id, raw_p, raw_cp in rows:
+            cand = raw_cp or raw_p or ""
+            cand_digits = re.sub(r"\D", "", cand)
+            if len(cand_digits) >= 10 and cand_digits[-10:] == target_last10:
+                await db.execute("""
+                    UPDATE appointments
+                    SET telegram_id = ?, client_phone = COALESCE(NULLIF(client_phone, ''), ?)
+                    WHERE id = ?
+                """, (telegram_id, phone_e164, app_id))
+                linked_ids.append(int(app_id))
+
+        await db.commit()
+    return phone_e164, linked_ids
 
 
 async def save_support_message(

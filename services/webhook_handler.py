@@ -20,7 +20,8 @@ from config import YCLIENTS_COMPANY_TO_BRANCH
 from database import db
 from services import booking_service as bs
 from services import calendar_helper as ch
-from services.scheduler import schedule_appointment_reminders, remove_appointment_reminders
+from services import max_sender
+from services.scheduler import schedule_appointment_reminders, remove_appointment_reminders, _strip_markdown_for_max
 from keyboards import inline as ikb
 
 logger = logging.getLogger(__name__)
@@ -125,8 +126,8 @@ def normalize_phone(raw: str | None) -> str | None:
 async def find_user_by_phone(phone: str | None) -> dict | None:
     """
     Ищет пользователя в таблице users по последним 10 цифрам телефона.
-    Если с одним номером связано несколько записей, детерминированно выбирает
-    самый последний / активный профиль пользователя.
+    Если в users телефон ещё не заполнен, проверяет историю записей appointments
+    (telegram_id > 0 с тем же номером) и синхронизирует users.phone при находке.
     """
     target_last10 = normalize_phone(phone)
     if not target_last10:
@@ -143,6 +144,35 @@ async def find_user_by_phone(phone: str | None) -> dict | None:
             user_phone = normalize_phone(row["phone"])
             if user_phone and user_phone == target_last10:
                 return dict(row)
+
+        # Fallback: поиск по прошлым/активным записям в appointments только для тех пользователей,
+        # у кого в users ещё не указан свой телефон (иначе клиент мог записывать другого человека).
+        cur_apps = await conn.execute("""
+            SELECT a.telegram_id, a.client_phone, a.phone
+            FROM appointments a
+            JOIN users u ON u.telegram_id = a.telegram_id
+            WHERE a.telegram_id IS NOT NULL AND a.telegram_id > 0
+              AND (u.phone IS NULL OR u.phone = '')
+              AND ((a.client_phone IS NOT NULL AND a.client_phone != '') OR (a.phone IS NOT NULL AND a.phone != ''))
+            ORDER BY a.id DESC
+        """)
+        app_rows = await cur_apps.fetchall()
+        for app_row in app_rows:
+            cand_raw = app_row["client_phone"] or app_row["phone"]
+            if normalize_phone(cand_raw) == target_last10:
+                tg_id = int(app_row["telegram_id"])
+                sync_e164 = db.normalize_client_phone(cand_raw) or db.normalize_client_phone(phone)
+                if sync_e164:
+                    await conn.execute(
+                        "UPDATE users SET phone = COALESCE(NULLIF(phone, ''), ?) WHERE telegram_id = ?",
+                        (sync_e164, tg_id),
+                    )
+                    await conn.commit()
+                cur_u = await conn.execute("SELECT * FROM users WHERE telegram_id = ?", (tg_id,))
+                u_row = await cur_u.fetchone()
+                if u_row:
+                    return dict(u_row)
+                return {"telegram_id": tg_id, "phone": sync_e164 or cand_raw}
     return None
 
 
@@ -231,7 +261,7 @@ def _extract_record_data(payload: dict) -> dict | None:
     if isinstance(data, list):
         data = data[0] if data and isinstance(data[0], dict) else {}
 
-    record_id = data.get("id") or payload.get("id")
+    record_id = data.get("id") or payload.get("resource_id") or payload.get("id")
     company_id = data.get("company_id") or payload.get("company_id")
     if not record_id or not company_id:
         return None
@@ -240,7 +270,7 @@ def _extract_record_data(payload: dict) -> dict | None:
     client = data.get("client")
     if not isinstance(client, dict):
         client = {}
-    client_phone = client.get("phone") or ""
+    client_phone = client.get("phone") or data.get("phone") or data.get("client_phone") or payload.get("phone") or ""
     client_name = client.get("name") or data.get("client_name") or "Гость"
 
     # Дата и время визита
@@ -432,6 +462,24 @@ def _get_branch_address(branch_id: str) -> str:
     return branch.get("address", "г. Кудрово")
 
 
+async def _send_max_instant_notification(step_key: str, phone: str | None, bot: Bot, **kwargs) -> None:
+    """Опционально отправляет мгновенное уведомление в MAX при MAX_ENABLED=true и MAX_INSTANT_NOTIFY=true."""
+    if not (config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", False)):
+        return
+    norm_phone = db.normalize_client_phone(phone)
+    if not norm_phone:
+        return
+    try:
+        step = await db.get_step_content(step_key)
+        raw_text = step.get("custom_text") or db.DEFAULT_STEPS.get(step_key, {}).get("text", "")
+        rendered = db._format_step_text(raw_text, kwargs)
+        clean_text = _strip_markdown_for_max(rendered)
+        if clean_text:
+            await max_sender.send_max_reminder(norm_phone, clean_text, bot=bot)
+    except Exception as e:
+        logger.warning("Webhook MAX instant notify (%s) error for ***%s: %s", step_key, norm_phone[-4:], e)
+
+
 async def handle_webhook_event(payload: dict, bot: Bot):
     """
     Главный диспетчер входящих вебхуков YCLIENTS.
@@ -618,6 +666,34 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
             await schedule_appointment_reminders(bot, appointment_id)
         except Exception as e:
             logger.error("Webhook (MAX): ошибка постановки напоминаний для записи #%s: %s", appointment_id, e)
+
+        if config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", False):
+            try:
+                formatted_date = date.fromisoformat(record_data["visit_date"]).strftime("%d.%m.%Y")
+            except Exception:
+                formatted_date = record_data["visit_date"]
+            total_price_str = (
+                f'{record_data["total_price"]:,} ₽'.replace(",", " ")
+                if record_data["total_price"]
+                else "уточняется при визите"
+            )
+            await _send_max_instant_notification(
+                "max_record_created",
+                client_phone_e164,
+                bot,
+                client_name=record_data["client_name"] or "Гость",
+                branch_title=branch_title,
+                address=_get_branch_address(branch_id),
+                services_list=record_data["services_list"],
+                service_title=record_data["services_list"],
+                master_name=record_data["master_name"],
+                visit_date=formatted_date,
+                formatted_date=formatted_date,
+                visit_time=record_data["visit_time"],
+                total_duration=record_data["total_duration"],
+                total_price=total_price_str,
+                price=total_price_str,
+            )
         return
 
     telegram_id = user["telegram_id"]
@@ -964,6 +1040,26 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
             )
         except Exception as e:
             logger.warning("Webhook: ошибка отправки уведомления об обновлении user=%s: %s", telegram_id, e)
+    elif (date_changed or time_changed or master_changed) and not has_tg:
+        branch_title = _get_branch_title(branch_id)
+        new_date = record_data["visit_date"] if date_changed else existing["visit_date"]
+        new_time = record_data["visit_time"] if time_changed else existing["visit_time"]
+        new_master = record_data["master_name"] if master_changed else existing["master_name"]
+        new_services = record_data["services_list"] if service_changed else existing["service_title"]
+        formatted_date = date.fromisoformat(new_date).strftime("%d.%m.%Y")
+        await _send_max_instant_notification(
+            "max_record_updated",
+            existing.get("client_phone") or existing.get("phone"),
+            bot,
+            client_name=existing.get("client_name") or "Гость",
+            branch_title=branch_title,
+            services_list=new_services,
+            service_title=new_services,
+            master_name=new_master,
+            visit_date=formatted_date,
+            formatted_date=formatted_date,
+            visit_time=new_time,
+        )
 
 
 async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
@@ -1001,10 +1097,23 @@ async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
 
     # Уведомляем гостя
     telegram_id = existing.get("telegram_id")
-    if not telegram_id or int(telegram_id) <= 0:
-        return
     branch_title = _get_branch_title(branch_id)
     formatted_date = date.fromisoformat(existing["visit_date"]).strftime("%d.%m.%Y")
+    if not telegram_id or int(telegram_id) <= 0:
+        await _send_max_instant_notification(
+            "max_record_cancelled",
+            existing.get("client_phone") or existing.get("phone"),
+            bot,
+            client_name=existing.get("client_name") or "Гость",
+            branch_title=branch_title,
+            services_list=existing["service_title"],
+            service_title=existing["service_title"],
+            master_name=existing["master_name"],
+            visit_date=formatted_date,
+            formatted_date=formatted_date,
+            visit_time=existing["visit_time"],
+        )
+        return
 
     try:
         await db.render_step_to_chat(

@@ -19,6 +19,7 @@ from database import db
 router = Router()
 _IGNORED_SUPPORT_BUTTONS = MAIN_MENU_BUTTONS | {
     "❌ Отменить запись",
+    "❌ Отмена привязки",
     "❌ Завершить диалог с администратором",
     "🚪 Выйти из диалога",
 }
