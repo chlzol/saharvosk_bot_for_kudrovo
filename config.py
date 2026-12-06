@@ -76,11 +76,11 @@ ARCHIVE_GROUPS_ENV = {
     "leningradskaya": _parse_int("ARCHIVE_GROUP_LENINGRADSKAYA", 0),
 }
 
-# --- Настройки прямого клиента мессенджера MAX (напоминания о визитах) ---
+# --- Настройки прямого клиента мессенджера MAX (напоминания и уведомления о визитах) ---
 MAX_ENABLED = _parse_bool("MAX_ENABLED", default=False)
-MAX_INSTANT_NOTIFY = _parse_bool("MAX_INSTANT_NOTIFY", default=False)
+MAX_INSTANT_NOTIFY = _parse_bool("MAX_INSTANT_NOTIFY", default=True)
 _raw_max_mode = (os.getenv("MAX_MODE") or "fallback").strip().lower()
-MAX_MODE = _raw_max_mode if _raw_max_mode in ("fallback", "both") else "fallback"
+MAX_MODE = _raw_max_mode if _raw_max_mode in ("fallback", "both", "always") else "fallback"
 MAX_SESSION_PATH = (os.getenv("MAX_SESSION_PATH") or "max_session").strip() or "max_session"
 _raw_max_backend = (os.getenv("MAX_BACKEND") or "ws").strip().lower()
 MAX_BACKEND = _raw_max_backend if _raw_max_backend in ("ws", "playwright") else "ws"

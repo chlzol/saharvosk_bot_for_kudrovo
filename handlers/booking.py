@@ -15,6 +15,7 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
 
+import config
 from states.booking import BookingState, ReviewState, ProfileState
 from services import booking_service as bs
 from services import yclients_api
@@ -22,6 +23,8 @@ from services import calendar_helper as ch
 from services.scheduler import (
     schedule_appointment_reminders,
     remove_appointment_reminders,
+    deliver_channel_notification,
+    is_max_always_mode,
     send_24h_reminder,
     send_1h_reminder,
     send_aftercare_and_nps,
@@ -2290,6 +2293,7 @@ async def finalize_booking(call: CallbackQuery, state: FSMContext):
                         "master_name": master_name,
                         "visit_date": data["visit_date"],
                         "visit_time": data["visit_time"],
+                        "created_notify_sent": 1,
                         "yclients_record_id": yclients_rec_id
                     }
                 )
@@ -2407,6 +2411,33 @@ async def finalize_booking(call: CallbackQuery, state: FSMContext):
 
             await call.answer("Бронирование подтверждено ✨")
             answered = True
+
+            if config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", True) and is_max_always_mode():
+                await deliver_channel_notification(
+                    call.bot,
+                    telegram_id=uid,
+                    phone=data.get("phone"),
+                    tg_step_key=None,
+                    already_sent_tg=True,
+                    max_step_key="max_record_created",
+                    max_kwargs={
+                        "client_name": data["client_name"],
+                        "branch_title": branch.get("title", data["branch_id"]),
+                        "address": address,
+                        "services_list": summary["titles_inline"],
+                        "service_title": summary["titles_inline"],
+                        "master_name": master_name,
+                        "visit_date": formatted_date,
+                        "formatted_date": formatted_date,
+                        "visit_time": data["visit_time"],
+                        "total_duration": summary["total_duration"],
+                        "total_price": summary["total_price"],
+                        "price": summary["total_price"],
+                    },
+                    allow_tg=False,
+                    allow_max=True,
+                    context_label=f"создание записи #{appointment_id} (бот)",
+                )
         finally:
             _pending_bookings.discard(uid)
             if not answered:

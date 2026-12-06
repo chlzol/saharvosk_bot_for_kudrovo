@@ -549,9 +549,10 @@ BASE_STEPS = {
     },
     "max_record_created": {
         "group": "memos",
-        "title": "💬 MAX: Уведомление о создании записи",
+        "title": "💬 MAX: Уведомление об успешной записи",
         "text": (
-            "Ваш визит забронирован · Sahar&Vosk\n\n"
+            "Ваш визит забронирован · Sahar&Vosk\n"
+            "──────────────\n"
             "Здравствуйте, {client_name}!\n"
             "Студия: Sahar&Vosk · {branch_title} ({address})\n"
             "Услуги: {services_list}\n"
@@ -567,7 +568,8 @@ BASE_STEPS = {
         "group": "memos",
         "title": "💬 MAX: Уведомление о переносе / изменении записи",
         "text": (
-            "Параметры визита обновлены · Sahar&Vosk\n\n"
+            "Параметры визита обновлены · Sahar&Vosk\n"
+            "──────────────\n"
             "{client_name}, детали вашей записи были изменены администратором студии:\n"
             "Студия: Sahar&Vosk · {branch_title}\n"
             "Услуги: {services_list}\n"
@@ -581,12 +583,28 @@ BASE_STEPS = {
         "group": "memos",
         "title": "💬 MAX: Уведомление об отмене записи",
         "text": (
-            "Визит отменён · Sahar&Vosk\n\n"
+            "Визит отменён · Sahar&Vosk\n"
+            "──────────────\n"
             "{client_name}, ваша запись в студию Sahar&Vosk · {branch_title} на {visit_date} в {visit_time} "
             "(специалист {master_name}) была отменена.\n\n"
             "Если нужно подобрать другое время, позвоните нам: +7 (812) 988-98-53."
         ),
         "hints": "{client_name}, {branch_title}, {visit_date}, {visit_time}, {master_name}"
+    },
+    "max_visit_completed": {
+        "group": "memos",
+        "title": "💬 MAX: Завершение визита (уход и благодарность)",
+        "text": (
+            "Благодарим за визит · Sahar&Vosk\n"
+            "──────────────\n"
+            "Здравствуйте, {client_name}! Спасибо, что выбрали студию Sahar&Vosk ({branch_title}).\n\n"
+            "Процедура: {service_title}\n"
+            "Специалист: {master_name}\n\n"
+            "Рекомендации после процедуры: в ближайшие 24 часа воздержитесь от бани, сауны, солярия и скрабов, используйте мягкое увлажняющее средство.\n\n"
+            "Будем рады видеть вас снова!\n"
+            "Телефон студии: +7 (812) 988-98-53"
+        ),
+        "hints": "{client_name}, {branch_title}, {service_title}, {master_name}, {visit_date}, {visit_time}"
     },
     "rem_repeat": {
         "group": "memos",
@@ -602,17 +620,18 @@ BASE_STEPS = {
     },
     "nps_request": {
         "group": "memos",
-        "title": "⭐️ Оценка визита (NPS-запрос)",
+        "title": "⭐️ Завершение визита и оценка (NPS)",
         "text": (
             "✨ **Благодарим за визит в Sahar&Vosk!**\n"
             "──────────────\n"
             "📍 **Студия:** Sahar&Vosk · {branch_title}\n"
             "✨ **Услуга:** {service_title}\n"
             "👩‍⚕️ **Специалист:** {master_name}\n\n"
+            "Рекомендуем в первые 24 часа избегать сауны, горячих ванн, солярия и скрабов — кожа отблагодарит вас идеальной гладкостью.\n\n"
             "Нам очень важно, чтобы каждый визит приносил вам удовольствие. "
             "Пожалуйста, оцените качество сервиса от 1 до 5 звёзд 👇"
         ),
-        "hints": "{branch_title}, {service_title}, {master_name}"
+        "hints": "{client_name}, {branch_title}, {service_title}, {master_name}, {visit_date}, {visit_time}"
     },
     "nps_high": {
         "group": "memos",
@@ -840,6 +859,7 @@ async def _migrate_appointments_nullable_telegram_id(db: aiosqlite.Connection) -
         "branch_id", "branch_title", "cat_id", "service_id", "service_title",
         "price", "duration", "master_id", "master_name", "visit_date",
         "visit_time", "status", "confirmed", "rem_24h_sent", "rem_1h_sent",
+        "created_notify_sent", "completed_notify_sent",
         "yclients_record_id", "created_at",
     ]
     copy_cols = [c for c in target_cols if c in existing_col_names]
@@ -871,6 +891,8 @@ async def _migrate_appointments_nullable_telegram_id(db: aiosqlite.Connection) -
                 confirmed INTEGER DEFAULT 0,
                 rem_24h_sent INTEGER DEFAULT 0,
                 rem_1h_sent INTEGER DEFAULT 0,
+                created_notify_sent INTEGER DEFAULT 0,
+                completed_notify_sent INTEGER DEFAULT 0,
                 yclients_record_id TEXT,
                 created_at TEXT
             )
@@ -879,6 +901,10 @@ async def _migrate_appointments_nullable_telegram_id(db: aiosqlite.Connection) -
             await db.execute(f"INSERT INTO appointments_new ({cols_sql}) SELECT {cols_sql} FROM appointments;")
         await db.execute("DROP TABLE appointments;")
         await db.execute("ALTER TABLE appointments_new RENAME TO appointments;")
+        if "created_notify_sent" not in existing_col_names:
+            await db.execute("UPDATE appointments SET created_notify_sent = 1;")
+        if "completed_notify_sent" not in existing_col_names:
+            await db.execute("UPDATE appointments SET completed_notify_sent = 1;")
         await db.commit()
     finally:
         await db.execute("PRAGMA foreign_keys=ON;")
@@ -937,6 +963,8 @@ async def init_db():
                 confirmed INTEGER DEFAULT 0,
                 rem_24h_sent INTEGER DEFAULT 0,
                 rem_1h_sent INTEGER DEFAULT 0,
+                created_notify_sent INTEGER DEFAULT 0,
+                completed_notify_sent INTEGER DEFAULT 0,
                 yclients_record_id TEXT,
                 created_at TEXT
             )
@@ -966,6 +994,14 @@ async def init_db():
             await db.execute("ALTER TABLE appointments ADD COLUMN rem_1h_sent INTEGER DEFAULT 0;")
         except Exception:
             pass
+        cur_app_cols = await db.execute("PRAGMA table_info(appointments);")
+        app_col_names = {r[1] for r in await cur_app_cols.fetchall()}
+        if "created_notify_sent" not in app_col_names:
+            await db.execute("ALTER TABLE appointments ADD COLUMN created_notify_sent INTEGER DEFAULT 0;")
+            await db.execute("UPDATE appointments SET created_notify_sent = 1;")
+        if "completed_notify_sent" not in app_col_names:
+            await db.execute("ALTER TABLE appointments ADD COLUMN completed_notify_sent INTEGER DEFAULT 0;")
+            await db.execute("UPDATE appointments SET completed_notify_sent = 1;")
         try:
             await db.execute("CREATE INDEX IF NOT EXISTS idx_appointments_yclients_record_id ON appointments(yclients_record_id);")
         except Exception:
@@ -1718,19 +1754,23 @@ async def reschedule_and_create_appointment(old_app_id: int | None, telegram_id:
                     WHERE id = ? AND telegram_id IS NULL AND status = 'active'
                 """, (old_app_id,))
 
+        created_notify_sent = int(bool(new_data.get("created_notify_sent", 0)))
+        completed_notify_sent = int(bool(new_data.get("completed_notify_sent", 0)))
         cursor = await db.execute("""
             INSERT INTO appointments (
                 telegram_id, client_name, phone, client_phone,
                 branch_id, branch_title, cat_id,
                 service_id, service_title, price, duration,
                 master_id, master_name, visit_date, visit_time,
-                status, yclients_record_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                status, created_notify_sent, completed_notify_sent,
+                yclients_record_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
         """, (
             tg_id_int, new_data["client_name"], new_data["phone"], client_phone,
             new_data["branch_id"], new_data["branch_title"], new_data["cat_id"],
             new_data["service_id"], new_data["service_title"], new_data["price"], duration,
             new_data["master_id"], new_data["master_name"], new_data["visit_date"], norm_time,
+            created_notify_sent, completed_notify_sent,
             yc_rec_id, now
         ))
         appointment_id = cursor.lastrowid
@@ -1806,9 +1846,10 @@ async def get_appointments_for_scheduler() -> list[dict]:
             WHERE (
                 (telegram_id IS NOT NULL AND telegram_id > 0)
                 OR (
-                    status = 'active'
+                    status IN ('active', 'completed')
                     AND client_phone IS NOT NULL
                     AND client_phone != ''
+                    AND (status = 'active' OR COALESCE(completed_notify_sent, 0) = 0)
                 )
             )
               AND (status = 'active'
@@ -1873,6 +1914,48 @@ async def claim_appointment_reminder(appointment_id: int, kind: str) -> bool:
         """, (appointment_id,))
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def claim_appointment_created_notify(appointment_id: int) -> bool:
+    """Атомарно фиксирует отправку уведомления о создании записи."""
+    async with _connect() as db:
+        cursor = await db.execute("""
+            UPDATE appointments
+            SET created_notify_sent = 1
+            WHERE id = ? AND status = 'active' AND COALESCE(created_notify_sent, 0) = 0
+        """, (appointment_id,))
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def claim_appointment_completed_notify(appointment_id: int) -> bool:
+    """Атомарно фиксирует отправку уведомления о завершении визита."""
+    async with _connect() as db:
+        cursor = await db.execute("""
+            UPDATE appointments
+            SET completed_notify_sent = 1
+            WHERE id = ? AND status IN ('active', 'completed') AND COALESCE(completed_notify_sent, 0) = 0
+        """, (appointment_id,))
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def mark_appointment_completed(appointment_id: int, mark_notify_sent: bool = False) -> None:
+    """Переводит запись в статус 'completed' (и при необходимости помечает completed_notify_sent = 1)."""
+    async with _connect() as db:
+        if mark_notify_sent:
+            await db.execute("""
+                UPDATE appointments
+                SET status = 'completed', completed_notify_sent = 1
+                WHERE id = ? AND status IN ('active', 'completed')
+            """, (appointment_id,))
+        else:
+            await db.execute("""
+                UPDATE appointments
+                SET status = 'completed'
+                WHERE id = ? AND status = 'active'
+            """, (appointment_id,))
+        await db.commit()
 
 
 async def get_repeat_days(cat_id: str) -> int:

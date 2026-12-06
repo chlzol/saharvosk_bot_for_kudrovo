@@ -1170,7 +1170,13 @@ async def cb_admin_preview_step(call: CallbackQuery, state: FSMContext | None = 
     step_key = call.data.split(":", 1)[1]
     await call.answer("Загружаю предпросмотр...")
     today_fmt = db.now_msk().date().strftime("%d.%m.%Y")
-    safe_name = escape_md(call.from_user.first_name or "Анастасия")
+    is_max_step = step_key.startswith("max_")
+    safe_name = (call.from_user.first_name or "Анастасия") if is_max_step else escape_md(call.from_user.first_name or "Анастасия")
+    preview_services_list = (
+        "Глубокое бикини (2200 ₽, 30 мин.)"
+        if is_max_step
+        else "1. **Глубокое бикини** — 2200 ₽ (30 мин.)"
+    )
     await db.render_step(
         call.message,
         step_key,
@@ -1179,7 +1185,7 @@ async def cb_admin_preview_step(call: CallbackQuery, state: FSMContext | None = 
         cat_title="Удаление волос",
         subcat_title="Шугаринг",
         service_title="Глубокое бикини",
-        services_list="1. **Глубокое бикини** — 2200 ₽ (30 мин.)",
+        services_list=preview_services_list,
         count=1,
         total_price="2200 ₽",
         total_duration=30,

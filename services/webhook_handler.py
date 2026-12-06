@@ -20,8 +20,11 @@ from config import YCLIENTS_COMPANY_TO_BRANCH
 from database import db
 from services import booking_service as bs
 from services import calendar_helper as ch
-from services import max_sender
-from services.scheduler import schedule_appointment_reminders, remove_appointment_reminders, _strip_markdown_for_max
+from services.scheduler import (
+    schedule_appointment_reminders,
+    remove_appointment_reminders,
+    deliver_channel_notification,
+)
 from keyboards import inline as ikb
 
 logger = logging.getLogger(__name__)
@@ -462,22 +465,99 @@ def _get_branch_address(branch_id: str) -> str:
     return branch.get("address", "г. Кудрово")
 
 
-async def _send_max_instant_notification(step_key: str, phone: str | None, bot: Bot, **kwargs) -> None:
-    """Опционально отправляет мгновенное уведомление в MAX при MAX_ENABLED=true и MAX_INSTANT_NOTIFY=true."""
-    if not (config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", False)):
-        return
+async def _send_created_notification(
+    bot: Bot,
+    *,
+    appointment_id: int,
+    branch_id: str,
+    record_data: dict,
+    telegram_id: int | None,
+    phone: str | None,
+) -> None:
+    """Единая отправка уведомления о новой записи в Telegram и/или MAX с защитой от дублей."""
+    has_tg = bool(telegram_id is not None and int(telegram_id) > 0)
     norm_phone = db.normalize_client_phone(phone)
-    if not norm_phone:
+    allow_max = bool(config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", True) and norm_phone)
+    if not has_tg and not allow_max:
         return
+    if not await db.claim_appointment_created_notify(appointment_id):
+        logger.info("Webhook CREATE: уведомление по записи #%s уже отправлено, пропуск дубля", appointment_id)
+        return
+
+    branch_title = _get_branch_title(branch_id)
+    branch_address = _get_branch_address(branch_id)
     try:
-        step = await db.get_step_content(step_key)
-        raw_text = step.get("custom_text") or db.DEFAULT_STEPS.get(step_key, {}).get("text", "")
-        rendered = db._format_step_text(raw_text, kwargs)
-        clean_text = _strip_markdown_for_max(rendered)
-        if clean_text:
-            await max_sender.send_max_reminder(norm_phone, clean_text, bot=bot)
-    except Exception as e:
-        logger.warning("Webhook MAX instant notify (%s) error for ***%s: %s", step_key, norm_phone[-4:], e)
+        formatted_date = date.fromisoformat(record_data["visit_date"]).strftime("%d.%m.%Y")
+    except Exception:
+        formatted_date = record_data["visit_date"]
+
+    total_price_str = (
+        f'{record_data["total_price"]:,} ₽'.replace(",", " ")
+        if record_data.get("total_price")
+        else "уточняется при визите"
+    )
+    client_name = str(record_data.get("client_name") or "Гость").strip() or "Гость"
+
+    kb = None
+    if has_tg:
+        google_cal_url = ch.generate_google_calendar_url(
+            title=f"Sahar&Vosk — {record_data['services_list']}",
+            visit_date=record_data["visit_date"],
+            visit_time=record_data["visit_time"],
+            duration_min=record_data["total_duration"],
+            location=branch_address,
+            description=(
+                f"Специалист: {record_data['master_name']}\n"
+                f"Студия: Sahar&Vosk · {branch_title}\n"
+                f"Адрес: {branch_address}\n"
+                f"Телефон: +7 (812) 988-98-53"
+            ),
+        )
+        kb = ikb.appointment_manage_kb(
+            appointment_id,
+            branch_id=branch_id,
+            google_cal_url=google_cal_url,
+        )
+
+    await deliver_channel_notification(
+        bot,
+        telegram_id=telegram_id,
+        phone=norm_phone,
+        tg_step_key="webhook_record_created",
+        tg_kwargs={
+            "appointment_id": appointment_id,
+            "branch_title": db.escape_md(branch_title),
+            "services_list": db.escape_md(record_data["services_list"]),
+            "service_title": db.escape_md(record_data["services_list"]),
+            "master_name": db.escape_md(record_data["master_name"]),
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": record_data["visit_time"],
+            "total_price": total_price_str,
+            "price": total_price_str,
+            "total_duration": record_data["total_duration"],
+            "duration": record_data["total_duration"],
+        },
+        tg_reply_markup=kb,
+        max_step_key="max_record_created",
+        max_kwargs={
+            "client_name": client_name,
+            "branch_title": branch_title,
+            "address": branch_address,
+            "services_list": record_data["services_list"],
+            "service_title": record_data["services_list"],
+            "master_name": record_data["master_name"],
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": record_data["visit_time"],
+            "total_duration": record_data["total_duration"],
+            "total_price": total_price_str,
+            "price": total_price_str,
+        },
+        allow_tg=has_tg,
+        allow_max=allow_max,
+        context_label=f"создание записи #{appointment_id} (webhook)",
+    )
 
 
 async def handle_webhook_event(payload: dict, bot: Bot):
@@ -667,33 +747,14 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
         except Exception as e:
             logger.error("Webhook (MAX): ошибка постановки напоминаний для записи #%s: %s", appointment_id, e)
 
-        if config.MAX_ENABLED and getattr(config, "MAX_INSTANT_NOTIFY", False):
-            try:
-                formatted_date = date.fromisoformat(record_data["visit_date"]).strftime("%d.%m.%Y")
-            except Exception:
-                formatted_date = record_data["visit_date"]
-            total_price_str = (
-                f'{record_data["total_price"]:,} ₽'.replace(",", " ")
-                if record_data["total_price"]
-                else "уточняется при визите"
-            )
-            await _send_max_instant_notification(
-                "max_record_created",
-                client_phone_e164,
-                bot,
-                client_name=record_data["client_name"] or "Гость",
-                branch_title=branch_title,
-                address=_get_branch_address(branch_id),
-                services_list=record_data["services_list"],
-                service_title=record_data["services_list"],
-                master_name=record_data["master_name"],
-                visit_date=formatted_date,
-                formatted_date=formatted_date,
-                visit_time=record_data["visit_time"],
-                total_duration=record_data["total_duration"],
-                total_price=total_price_str,
-                price=total_price_str,
-            )
+        await _send_created_notification(
+            bot,
+            appointment_id=appointment_id,
+            branch_id=branch_id,
+            record_data=record_data,
+            telegram_id=None,
+            phone=client_phone_e164,
+        )
         return
 
     telegram_id = user["telegram_id"]
@@ -769,59 +830,15 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
     except Exception as e:
         logger.error("Webhook: ошибка постановки напоминаний для записи #%s: %s", appointment_id, e)
 
-    # 8. Отправляем карточку визита гостю
-    try:
-        formatted_date = date.fromisoformat(record_data["visit_date"]).strftime("%d.%m.%Y")
-        total_price_str = (
-            f'{record_data["total_price"]:,} ₽'.replace(",", " ")
-            if record_data["total_price"]
-            else "уточняется при визите"
-        )
-
-        google_cal_url = ch.generate_google_calendar_url(
-            title=f"Sahar&Vosk — {record_data['services_list']}",
-            visit_date=record_data["visit_date"],
-            visit_time=record_data["visit_time"],
-            duration_min=record_data["total_duration"],
-            location=branch_address,
-            description=(
-                f"Специалист: {record_data['master_name']}\n"
-                f"Студия: Sahar&Vosk · {branch_title}\n"
-                f"Адрес: {branch_address}\n"
-                f"Телефон: +7 (812) 988-98-53"
-            ),
-        )
-
-        kb = ikb.appointment_manage_kb(
-            appointment_id,
-            branch_id=branch_id,
-            google_cal_url=google_cal_url,
-        )
-
-        await db.render_step_to_chat(
-            bot,
-            chat_id=telegram_id,
-            step_key="webhook_record_created",
-            reply_markup=kb,
-            appointment_id=appointment_id,
-            branch_title=db.escape_md(branch_title),
-            services_list=db.escape_md(record_data["services_list"]),
-            service_title=db.escape_md(record_data["services_list"]),
-            master_name=db.escape_md(record_data["master_name"]),
-            visit_date=formatted_date,
-            formatted_date=formatted_date,
-            visit_time=record_data["visit_time"],
-            total_price=total_price_str,
-            price=total_price_str,
-            total_duration=record_data["total_duration"],
-            duration=record_data["total_duration"],
-        )
-    except Exception as e:
-        logger.warning(
-            "Webhook: не удалось доставить сообщение гостю %s (возможно, бот заблокирован): %s",
-            telegram_id,
-            e,
-        )
+    # 8. Единая доставка уведомления о создании записи (TG и/или MAX)
+    await _send_created_notification(
+        bot,
+        appointment_id=appointment_id,
+        branch_id=branch_id,
+        record_data=record_data,
+        telegram_id=telegram_id,
+        phone=client_phone_norm or user_phone,
+    )
 
 
 async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
@@ -959,6 +976,7 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
     if date_changed or time_changed or phone_changed:
         update_fields["rem_24h_sent"] = 0
         update_fields["rem_1h_sent"] = 0
+        update_fields["completed_notify_sent"] = 0
     if master_changed:
         update_fields["master_name"] = record_data["master_name"]
         update_fields["master_id"] = record_data["master_id"]
@@ -983,27 +1001,27 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
     logger.info("Webhook UPDATE: запись #%s обновлена: %s", existing["id"], list(update_fields.keys()))
     _telemetry["updated"] = int(_telemetry["updated"]) + 1
 
-    # Если изменились дата, время или канал доставки — пересоздаём таймеры напоминаний
+    # Если изменились дата, время, длительность или канал доставки — пересоздаём таймеры напоминаний
     has_tg = bool(existing.get("telegram_id") and int(existing["telegram_id"]) > 0)
     has_max = bool(config.MAX_ENABLED and db.normalize_client_phone(existing.get("client_phone") or existing.get("phone")))
-    if (date_changed or time_changed or reassigned_reminder_channel) and (has_tg or has_max):
+    if (date_changed or time_changed or duration_changed or reassigned_reminder_channel) and (has_tg or has_max):
         try:
             await schedule_appointment_reminders(bot, existing["id"])
         except Exception as e:
             logger.error("Webhook: ошибка пересоздания напоминаний #%s: %s", existing["id"], e)
 
-    # Уведомляем клиента, только если поменялись дата, время или специалист
-    if (date_changed or time_changed or master_changed) and has_tg:
-        telegram_id = int(existing["telegram_id"])
+    # Уведомляем клиента через единый роутер TG / MAX, только если поменялись дата, время или специалист
+    if date_changed or time_changed or master_changed:
         branch_title = _get_branch_title(branch_id)
+        branch_address = _get_branch_address(branch_id)
         new_date = record_data["visit_date"] if date_changed else existing["visit_date"]
         new_time = record_data["visit_time"] if time_changed else existing["visit_time"]
         new_master = record_data["master_name"] if master_changed else existing["master_name"]
         new_services = record_data["services_list"] if service_changed else existing["service_title"]
         formatted_date = date.fromisoformat(new_date).strftime("%d.%m.%Y")
 
-        try:
-            branch_address = _get_branch_address(branch_id)
+        kb = None
+        if has_tg:
             google_cal_url = ch.generate_google_calendar_url(
                 title=f"Sahar&Vosk — {new_services}",
                 visit_date=new_date,
@@ -1017,48 +1035,42 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
                     f"Телефон: +7 (812) 988-98-53"
                 ),
             )
-
             kb = ikb.appointment_manage_kb(
                 existing["id"],
                 branch_id=branch_id,
                 google_cal_url=google_cal_url,
             )
 
-            await db.render_step_to_chat(
-                bot,
-                chat_id=telegram_id,
-                step_key="webhook_record_updated",
-                reply_markup=kb,
-                appointment_id=existing["id"],
-                branch_title=db.escape_md(branch_title),
-                services_list=db.escape_md(new_services),
-                service_title=db.escape_md(new_services),
-                master_name=db.escape_md(new_master),
-                visit_date=formatted_date,
-                formatted_date=formatted_date,
-                visit_time=new_time,
-            )
-        except Exception as e:
-            logger.warning("Webhook: ошибка отправки уведомления об обновлении user=%s: %s", telegram_id, e)
-    elif (date_changed or time_changed or master_changed) and not has_tg:
-        branch_title = _get_branch_title(branch_id)
-        new_date = record_data["visit_date"] if date_changed else existing["visit_date"]
-        new_time = record_data["visit_time"] if time_changed else existing["visit_time"]
-        new_master = record_data["master_name"] if master_changed else existing["master_name"]
-        new_services = record_data["services_list"] if service_changed else existing["service_title"]
-        formatted_date = date.fromisoformat(new_date).strftime("%d.%m.%Y")
-        await _send_max_instant_notification(
-            "max_record_updated",
-            existing.get("client_phone") or existing.get("phone"),
+        await deliver_channel_notification(
             bot,
-            client_name=existing.get("client_name") or "Гость",
-            branch_title=branch_title,
-            services_list=new_services,
-            service_title=new_services,
-            master_name=new_master,
-            visit_date=formatted_date,
-            formatted_date=formatted_date,
-            visit_time=new_time,
+            telegram_id=existing.get("telegram_id"),
+            phone=existing.get("client_phone") or existing.get("phone"),
+            tg_step_key="webhook_record_updated",
+            tg_kwargs={
+                "appointment_id": existing["id"],
+                "branch_title": db.escape_md(branch_title),
+                "services_list": db.escape_md(new_services),
+                "service_title": db.escape_md(new_services),
+                "master_name": db.escape_md(new_master),
+                "visit_date": formatted_date,
+                "formatted_date": formatted_date,
+                "visit_time": new_time,
+            },
+            tg_reply_markup=kb,
+            max_step_key="max_record_updated",
+            max_kwargs={
+                "client_name": existing.get("client_name") or "Гость",
+                "branch_title": branch_title,
+                "services_list": new_services,
+                "service_title": new_services,
+                "master_name": new_master,
+                "visit_date": formatted_date,
+                "formatted_date": formatted_date,
+                "visit_time": new_time,
+            },
+            allow_tg=has_tg,
+            allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
+            context_label=f"обновление записи #{existing['id']} (webhook)",
         )
 
 
@@ -1095,40 +1107,37 @@ async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
     _telemetry["deleted"] = int(_telemetry["deleted"]) + 1
     logger.info("Webhook DELETE: запись #%s успешно отменена", existing["id"])
 
-    # Уведомляем гостя
+    # Уведомляем гостя через единый роутер TG / MAX
     telegram_id = existing.get("telegram_id")
     branch_title = _get_branch_title(branch_id)
     formatted_date = date.fromisoformat(existing["visit_date"]).strftime("%d.%m.%Y")
-    if not telegram_id or int(telegram_id) <= 0:
-        await _send_max_instant_notification(
-            "max_record_cancelled",
-            existing.get("client_phone") or existing.get("phone"),
-            bot,
-            client_name=existing.get("client_name") or "Гость",
-            branch_title=branch_title,
-            services_list=existing["service_title"],
-            service_title=existing["service_title"],
-            master_name=existing["master_name"],
-            visit_date=formatted_date,
-            formatted_date=formatted_date,
-            visit_time=existing["visit_time"],
-        )
-        return
-
-    try:
-        await db.render_step_to_chat(
-            bot,
-            chat_id=int(telegram_id),
-            step_key="webhook_record_cancelled",
-            reply_markup=ikb.repeat_booking_kb(has_past_visit=True),
-            appointment_id=existing["id"],
-            branch_title=db.escape_md(branch_title),
-            services_list=db.escape_md(existing["service_title"]),
-            service_title=db.escape_md(existing["service_title"]),
-            master_name=db.escape_md(existing["master_name"]),
-            visit_date=formatted_date,
-            formatted_date=formatted_date,
-            visit_time=existing["visit_time"],
-        )
-    except Exception as e:
-        logger.warning("Webhook: ошибка уведомления об отмене user=%s: %s", telegram_id, e)
+    await deliver_channel_notification(
+        bot,
+        telegram_id=telegram_id,
+        phone=existing.get("client_phone") or existing.get("phone"),
+        tg_step_key="webhook_record_cancelled",
+        tg_kwargs={
+            "appointment_id": existing["id"],
+            "branch_title": db.escape_md(branch_title),
+            "services_list": db.escape_md(existing["service_title"]),
+            "service_title": db.escape_md(existing["service_title"]),
+            "master_name": db.escape_md(existing["master_name"]),
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": existing["visit_time"],
+        },
+        tg_reply_markup=ikb.repeat_booking_kb(has_past_visit=True),
+        max_step_key="max_record_cancelled",
+        max_kwargs={
+            "client_name": existing.get("client_name") or "Гость",
+            "branch_title": branch_title,
+            "services_list": existing["service_title"],
+            "service_title": existing["service_title"],
+            "master_name": existing["master_name"],
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": existing["visit_time"],
+        },
+        allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
+        context_label=f"отмена записи #{existing['id']} (webhook)",
+    )
