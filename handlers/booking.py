@@ -56,9 +56,9 @@ def _normalize_phone(raw_phone: str) -> str | None:
     digits = re.sub(r"\D", "", raw_str)
     if len(digits) == 10 and not raw_str.startswith("+"):
         return f"+7{digits}"
-    if len(digits) == 11 and digits[0] in ("7", "8"):
+    if len(digits) == 11 and (digits[0] == "7" or (digits[0] == "8" and not raw_str.startswith("+"))):
         return f"+7{digits[1:]}"
-    if raw_str.startswith("+") and 11 <= len(digits) <= 15 and digits[0] not in ("7", "8"):
+    if raw_str.startswith("+") and 11 <= len(digits) <= 15 and digits[0] != "7":
         return f"+{digits}"
     return None
 
@@ -94,6 +94,10 @@ _confirming_appointments: set[int] = set()
 _active_cart_ops: set[int] = set()
 _active_repeat_ops: set[int] = set()
 _pending_time_selection: set[int] = set()
+_pending_nps_ratings: set[int] = set()
+_pending_master_select: set[int] = set()
+_pending_date_select: set[int] = set()
+_pending_reschedule_ops: set[int] = set()
 
 
 def _build_booking_summary(selected_ids: list[str], data: dict | None = None) -> dict:
@@ -292,66 +296,76 @@ async def handle_nps_rating(call: CallbackQuery, state: FSMContext):
         await call.answer("Некорректные данные оценки.", show_alert=True)
         return
 
-    if await db.has_review_for_appointment(app_id):
-        await call.answer("Вы уже оставили оценку по этому визиту. Благодарим вас! ✨", show_alert=True)
+    if app_id in _pending_nps_ratings:
+        await call.answer("⏳ Сохраняем вашу оценку...", show_alert=False)
         return
+    _pending_nps_ratings.add(app_id)
+    try:
+        if await db.has_review_for_appointment(app_id):
+            await call.answer("Вы уже оставили оценку по этому визиту. Благодарим вас! ✨", show_alert=True)
+            return
 
-    app = await db.get_appointment_by_id(app_id)
-    if not app or app["telegram_id"] != call.from_user.id:
-        await call.answer("Запись не найдена.", show_alert=True)
-        return
+        app = await db.get_appointment_by_id(app_id)
+        if not app or app["telegram_id"] != call.from_user.id:
+            await call.answer("Запись не найдена.", show_alert=True)
+            return
 
-    branch_id = app["branch_id"]
-    branch = bs.get_branches().get(branch_id, {})
-    branch_title = branch.get("title", app["branch_title"])
+        branch_id = app["branch_id"]
+        branch = bs.get_branches().get(branch_id, {})
+        branch_title = branch.get("title", app["branch_title"])
 
-    review_id = await db.save_review(
-        appointment_id=app_id,
-        telegram_id=call.from_user.id,
-        branch_id=branch_id,
-        master_name=app["master_name"],
-        service_title=app["service_title"],
-        rating=rating
-    )
+        review_id = await db.save_review(
+            appointment_id=app_id,
+            telegram_id=call.from_user.id,
+            branch_id=branch_id,
+            master_name=app["master_name"],
+            service_title=app["service_title"],
+            rating=rating
+        )
+        if review_id is None:
+            await call.answer("Вы уже оставили оценку по этому визиту. Благодарим вас! ✨", show_alert=True)
+            return
 
-    stars_str = "⭐️" * rating
+        stars_str = "⭐️" * rating
 
-    if rating >= 4:
+        if rating >= 4:
+            await db.render_step(
+                call,
+                "nps_high",
+                reply_markup=ikb.yandex_review_kb(branch_id),
+                stars=stars_str,
+                master_name=escape_md(app["master_name"]),
+                branch_title=escape_md(branch_title),
+                service_title=escape_md(app["service_title"])
+            )
+            await notify_admins(
+                call.bot,
+                f"🌟 **Высокая оценка визита · Sahar&Vosk: {stars_str} ({rating}/5)**\n"
+                f"📍 Студия: {escape_md(branch_title)}\n"
+                f"👤 Клиент: {escape_md(app['client_name'])} (`{app['phone']}`)\n"
+                f"✨ Услуга: {escape_md(app['service_title'])}\n"
+                f"👩‍⚕️ Специалист: {escape_md(app['master_name'])}"
+            )
+            await call.answer("Благодарим за вашу оценку! ✨")
+            return
+
+        await state.set_state(ReviewState.entering_feedback)
+        await state.update_data(
+            review_id=review_id,
+            review_app_id=app_id,
+            review_rating=rating
+        )
         await db.render_step(
             call,
-            "nps_high",
-            reply_markup=ikb.yandex_review_kb(branch_id),
+            "nps_low",
             stars=stars_str,
             master_name=escape_md(app["master_name"]),
             branch_title=escape_md(branch_title),
             service_title=escape_md(app["service_title"])
         )
-        await notify_admins(
-            call.bot,
-            f"🌟 **Высокая оценка визита · Sahar&Vosk: {stars_str} ({rating}/5)**\n"
-            f"📍 Студия: {escape_md(branch_title)}\n"
-            f"👤 Клиент: {escape_md(app['client_name'])} (`{app['phone']}`)\n"
-            f"✨ Услуга: {escape_md(app['service_title'])}\n"
-            f"👩‍⚕️ Специалист: {escape_md(app['master_name'])}"
-        )
-        await call.answer("Благодарим за вашу оценку! ✨")
-        return
-
-    await state.set_state(ReviewState.entering_feedback)
-    await state.update_data(
-        review_id=review_id,
-        review_app_id=app_id,
-        review_rating=rating
-    )
-    await db.render_step(
-        call,
-        "nps_low",
-        stars=stars_str,
-        master_name=escape_md(app["master_name"]),
-        branch_title=escape_md(branch_title),
-        service_title=escape_md(app["service_title"])
-    )
-    await call.answer()
+        await call.answer()
+    finally:
+        _pending_nps_ratings.discard(app_id)
 
 
 @router.message(
@@ -687,7 +701,7 @@ async def cb_start_link_phone(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 
-@router.message(ProfileState.linking_phone, F.text == "❌ Отмена привязки")
+@router.message(F.text == "❌ Отмена привязки")
 async def cancel_link_phone_text(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
@@ -697,27 +711,45 @@ async def cancel_link_phone_text(message: Message, state: FSMContext):
     )
 
 
-@router.message(
-    ProfileState.linking_phone,
-    F.contact | (F.text & ~F.text.in_(MAIN_MENU_BUTTONS) & ~F.text.startswith("/")),
-)
+@router.message(ProfileState.linking_phone, F.contact)
 async def process_link_phone(message: Message, state: FSMContext):
-    raw_phone = message.contact.phone_number if message.contact else (message.text or "").strip()
-    phone = _normalize_phone(raw_phone)
-    if not phone:
+    contact = message.contact
+    contact_uid = getattr(contact, "user_id", None) if contact else None
+    sender_uid = message.from_user.id if message.from_user else None
+    if not contact or contact_uid is None or sender_uid is None or int(contact_uid) != int(sender_uid):
         await message.answer(
-            "⚠️ Пожалуйста, введите корректный номер телефона (например, `+79991234567`) или нажмите кнопку «📱 Отправить мой номер телефона» ниже.",
+            "⚠️ Для безопасности привязать можно только **свой** номер телефона с помощью кнопки **«📱 Отправить мой номер телефона»** ниже.\n"
+            "Пересланные контакты и чужие номера не принимаются.",
+            reply_markup=get_phone_keyboard(cancel_text="❌ Отмена привязки"),
             parse_mode="Markdown",
         )
         return
 
+    raw_phone = contact.phone_number or ""
+    phone = _normalize_phone(raw_phone)
+    if not phone:
+        await message.answer(
+            "⚠️ Не удалось распознать номер телефона из контакта. Пожалуйста, нажмите кнопку «📱 Отправить мой номер телефона» ниже или обратитесь к администратору.",
+            reply_markup=get_phone_keyboard(cancel_text="❌ Отмена привязки"),
+        )
+        return
+
     uid = message.from_user.id
-    linked_phone, linked_ids = await db.link_user_phone_and_appointments(
-        uid,
-        phone,
-        username=message.from_user.username,
-        first_name=message.from_user.first_name,
-    )
+    try:
+        linked_phone, linked_ids = await db.link_user_phone_and_appointments(
+            uid,
+            phone,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+        )
+    except db.PhoneAlreadyLinkedError as conflict_err:
+        await state.clear()
+        await message.answer(
+            f"⚠️ {conflict_err}",
+            reply_markup=await _get_main_kb_for(uid),
+        )
+        return
+
     if not linked_phone:
         await message.answer("⚠️ Не удалось распознать номер телефона. Попробуйте ещё раз.")
         return
@@ -742,10 +774,22 @@ async def process_link_phone(message: Message, state: FSMContext):
     await show_my_appointments(message, state)
 
 
-@router.message(ProfileState.linking_phone, ~F.contact & ~F.text)
+@router.message(
+    ProfileState.linking_phone,
+    (~F.contact & ~F.text)
+    | (
+        ~F.contact
+        & F.text
+        & ~F.text.in_(MAIN_MENU_BUTTONS)
+        & (F.text != "❌ Отмена привязки")
+        & ~F.text.startswith("/")
+    ),
+)
 async def process_link_phone_unsupported(message: Message):
     await message.answer(
-        "⚠️ Пожалуйста, нажмите кнопку «📱 Отправить мой номер телефона» или введите номер текстом (например, `+79991234567`).",
+        "⚠️ В целях безопасности ручной ввод номера отключён.\n"
+        "Пожалуйста, нажмите кнопку **«📱 Отправить мой номер телефона»** ниже — Telegram подтвердит, что номер принадлежит именно вам.",
+        reply_markup=get_phone_keyboard(cancel_text="❌ Отмена привязки"),
         parse_mode="Markdown",
     )
 
@@ -1077,49 +1121,58 @@ async def reschedule_user_appointment(call: CallbackQuery, state: FSMContext):
     except (ValueError, IndexError):
         await call.answer("Запись не найдена.", show_alert=True)
         return
-    app = await db.get_appointment_by_id(app_id)
 
-    if not app or app["telegram_id"] != call.from_user.id or app["status"] != "active":
-        await call.answer("Запись не найдена или уже отменена.", show_alert=True)
+    uid = call.from_user.id
+    if uid in _pending_reschedule_ops:
+        await call.answer("⏳ Загружаю доступные даты...", show_alert=False)
         return
+    _pending_reschedule_ops.add(uid)
+    try:
+        app = await db.get_appointment_by_id(app_id)
 
-    raw_srv_list = [s.strip() for s in str(app.get("service_id") or "").split(",") if s.strip()]
-    yc_rec_id = str(app.get("yclients_record_id") or "")
-    # Если вебхук сохранил record_id как заглушку service_id при пустых услугах — не передаем его как service_id в API
-    if yc_rec_id and len(raw_srv_list) == 1 and raw_srv_list[0] == yc_rec_id and not bs.get_service_by_id(raw_srv_list[0]):
-        srv_list = []
-    else:
-        srv_list = raw_srv_list
+        if not app or app["telegram_id"] != uid or app["status"] != "active":
+            await call.answer("Запись не найдена или уже отменена.", show_alert=True)
+            return
 
-    master_id = str(app.get("master_id") or "any")
-    api_dates = await yclients_api.fetch_available_dates(app["branch_id"], master_id, srv_list)
+        raw_srv_list = [s.strip() for s in str(app.get("service_id") or "").split(",") if s.strip()]
+        yc_rec_id = str(app.get("yclients_record_id") or "")
+        # Если вебхук сохранил record_id как заглушку service_id при пустых услугах — не передаем его как service_id в API
+        if yc_rec_id and len(raw_srv_list) == 1 and raw_srv_list[0] == yc_rec_id and not bs.get_service_by_id(raw_srv_list[0]):
+            srv_list = []
+        else:
+            srv_list = raw_srv_list
 
-    await state.clear()
-    await state.update_data(
-        reschedule_app_id=app_id,
-        branch_id=app["branch_id"],
-        cat_id=app.get("cat_id") or "other",
-        service_id=srv_list[0] if srv_list else "",
-        selected_services=srv_list,
-        master_id=master_id,
-        phone=app["phone"],
-        client_name=app["client_name"],
-        api_available_dates=api_dates,
-        fallback_service_title=app.get("service_title") or "Услуга",
-        fallback_price=int(app.get("price") or 0),
-        fallback_duration=int(app.get("duration") or 30),
-        fallback_master_name=app.get("master_name") or "Специалист",
-    )
-    await state.set_state(BookingState.choosing_date)
+        master_id = str(app.get("master_id") or "any")
+        api_dates = await yclients_api.fetch_available_dates(app["branch_id"], master_id, srv_list)
 
-    today = db.now_msk().date()
-    await db.render_step(
-        call,
-        "step_5_date",
-        reply_markup=ikb.calendar_kb(today.year, today.month, api_dates=api_dates),
-        master_name=escape_md(app.get("master_name") or "Специалист")
-    )
-    await call.answer("Выберите новую дату визита (текущая запись сохранится до подтверждения)")
+        await state.clear()
+        await state.update_data(
+            reschedule_app_id=app_id,
+            branch_id=app["branch_id"],
+            cat_id=app.get("cat_id") or "other",
+            service_id=srv_list[0] if srv_list else "",
+            selected_services=srv_list,
+            master_id=master_id,
+            phone=app["phone"],
+            client_name=app["client_name"],
+            api_available_dates=api_dates,
+            fallback_service_title=app.get("service_title") or "Услуга",
+            fallback_price=int(app.get("price") or 0),
+            fallback_duration=int(app.get("duration") or 30),
+            fallback_master_name=app.get("master_name") or "Специалист",
+        )
+        await state.set_state(BookingState.choosing_date)
+
+        today = db.now_msk().date()
+        await db.render_step(
+            call,
+            "step_5_date",
+            reply_markup=ikb.calendar_kb(today.year, today.month, api_dates=api_dates),
+            master_name=escape_md(app.get("master_name") or "Специалист")
+        )
+        await call.answer("Выберите новую дату визита (текущая запись сохранится до подтверждения)")
+    finally:
+        _pending_reschedule_ops.discard(uid)
 
 
 # =====================================================================
@@ -1815,28 +1868,36 @@ async def select_master(call: CallbackQuery, state: FSMContext):
     if not data:
         return
 
-    master_id = call.data.split(":")[1]
-    selected_ids = data.get("selected_services") or ([data["service_id"]] if data.get("service_id") else [])
+    uid = call.from_user.id
+    if uid in _pending_master_select:
+        await call.answer("⏳ Загружаю свободные даты...", show_alert=False)
+        return
+    _pending_master_select.add(uid)
+    try:
+        master_id = call.data.split(":")[1]
+        selected_ids = data.get("selected_services") or ([data["service_id"]] if data.get("service_id") else [])
 
-    api_dates = await yclients_api.fetch_available_dates(
-        branch_id=data["branch_id"],
-        master_id=master_id,
-        service_ids=selected_ids
-    )
+        api_dates = await yclients_api.fetch_available_dates(
+            branch_id=data["branch_id"],
+            master_id=master_id,
+            service_ids=selected_ids
+        )
 
-    await state.update_data(master_id=master_id, api_available_dates=api_dates)
-    await state.set_state(BookingState.choosing_date)
+        await state.update_data(master_id=master_id, api_available_dates=api_dates)
+        await state.set_state(BookingState.choosing_date)
 
-    today = db.now_msk().date()
-    master_name = _resolve_master_name(master_id, data)
+        today = db.now_msk().date()
+        master_name = _resolve_master_name(master_id, data)
 
-    await db.render_step(
-        call,
-        "step_5_date",
-        reply_markup=ikb.calendar_kb(today.year, today.month, api_dates=api_dates),
-        master_name=escape_md(master_name)
-    )
-    await call.answer()
+        await db.render_step(
+            call,
+            "step_5_date",
+            reply_markup=ikb.calendar_kb(today.year, today.month, api_dates=api_dates),
+            master_name=escape_md(master_name)
+        )
+        await call.answer()
+    finally:
+        _pending_master_select.discard(uid)
 
 
 @router.callback_query(F.data.startswith("cal:"))
@@ -1898,37 +1959,46 @@ async def select_date(call: CallbackQuery, state: FSMContext):
     except ValueError:
         await call.answer("Некорректная дата.", show_alert=True)
         return
-    selected_ids = data.get("selected_services") or ([data["service_id"]] if data.get("service_id") else [])
 
-    times = await yclients_api.fetch_available_times(
-        branch_id=data["branch_id"],
-        master_id=data["master_id"],
-        service_ids=selected_ids,
-        date_str=date_str
-    )
+    uid = call.from_user.id
+    if uid in _pending_date_select:
+        await call.answer("⏳ Загружаю свободное время...", show_alert=False)
+        return
+    _pending_date_select.add(uid)
+    try:
+        selected_ids = data.get("selected_services") or ([data["service_id"]] if data.get("service_id") else [])
 
-    if not times and not yclients_api.USE_YCLIENTS_API:
-        booked_slots = await db.get_booked_slots(
+        times = await yclients_api.fetch_available_times(
             branch_id=data["branch_id"],
             master_id=data["master_id"],
-            visit_date=date_str
+            service_ids=selected_ids,
+            date_str=date_str
         )
-        times = bs.get_available_times(date_str, booked_slots=booked_slots)
 
-    if not times:
-        await call.answer("На выбранную дату свободных окон не осталось. Пожалуйста, выберите другой день.", show_alert=True)
-        return
+        if not times and not yclients_api.USE_YCLIENTS_API:
+            booked_slots = await db.get_booked_slots(
+                branch_id=data["branch_id"],
+                master_id=data["master_id"],
+                visit_date=date_str
+            )
+            times = bs.get_available_times(date_str, booked_slots=booked_slots)
 
-    await state.update_data(visit_date=date_str)
-    await state.set_state(BookingState.choosing_time)
+        if not times:
+            await call.answer("На выбранную дату свободных окон не осталось. Пожалуйста, выберите другой день.", show_alert=True)
+            return
 
-    await db.render_step(
-        call,
-        "step_6_time",
-        reply_markup=ikb.times_kb(times),
-        formatted_date=formatted_date
-    )
-    await call.answer()
+        await state.update_data(visit_date=date_str)
+        await state.set_state(BookingState.choosing_time)
+
+        await db.render_step(
+            call,
+            "step_6_time",
+            reply_markup=ikb.times_kb(times),
+            formatted_date=formatted_date
+        )
+        await call.answer()
+    finally:
+        _pending_date_select.discard(uid)
 
 
 @router.callback_query(F.data == "back:dates")
@@ -2273,62 +2343,67 @@ async def finalize_booking(call: CallbackQuery, state: FSMContext):
                 master_id = assigned_staff_id
                 master_name = _resolve_master_name(assigned_staff_id, data)
 
+            db.begin_yc_record_creation(yclients_rec_id)
             try:
-                appointment_id = await db.reschedule_and_create_appointment(
-                    old_app_id=old_app_id if (old_app and old_app["status"] == "active") else None,
-                    telegram_id=uid,
-                    new_data={
-                        "telegram_id": uid,
-                        "client_name": data["client_name"],
-                        "phone": data["phone"],
-                        "client_phone": db.normalize_client_phone(data.get("phone")) or None,
-                        "branch_id": data["branch_id"],
-                        "branch_title": branch.get("title", data["branch_id"]),
-                        "cat_id": data.get("cat_id", "other"),
-                        "service_id": ",".join(str(x) for x in selected_ids) or str(yclients_rec_id),
-                        "service_title": summary["titles_inline"],
-                        "price": summary["total_price_num"],
-                        "duration": summary["total_duration"],
-                        "master_id": master_id,
-                        "master_name": master_name,
-                        "visit_date": data["visit_date"],
-                        "visit_time": data["visit_time"],
-                        "created_notify_sent": 1,
-                        "yclients_record_id": yclients_rec_id
-                    }
-                )
-            except Exception as db_err:
-                logging.exception(f"Ошибка сохранения записи в БД после создания YCLIENTS #{yclients_rec_id}: {db_err}")
                 try:
-                    rolled_back = await yclients_api.delete_yclients_record(data["branch_id"], yclients_rec_id)
-                except Exception:
-                    rolled_back = False
-                await state.clear()
-                rollback_note = (
-                    "Запись в YCLIENTS автоматически отменена (откат выполнен)."
-                    if rolled_back
-                    else f"⚠️ **КРИТИЧНО:** не удалось откатить запись YCLIENTS `#{yclients_rec_id}` — проверьте CRM вручную!"
-                )
-                try:
-                    await notify_admins(
-                        call.bot,
-                        f"🚨 **Сбой БД при сохранении записи · Sahar&Vosk**\n"
-                        f"Клиент: {escape_md(data['client_name'])} (`{data['phone']}`)\n"
-                        f"Студия: {escape_md(branch.get('title', data['branch_id']))}, {formatted_date} в {data['visit_time']}\n"
-                        f"{rollback_note}"
+                    async with db.hold_yc_record_lock(yclients_rec_id):
+                        appointment_id = await db.reschedule_and_create_appointment(
+                            old_app_id=old_app_id if (old_app and old_app["status"] == "active") else None,
+                            telegram_id=uid,
+                            new_data={
+                                "telegram_id": uid,
+                                "client_name": data["client_name"],
+                                "phone": data["phone"],
+                                "client_phone": db.normalize_client_phone(data.get("phone")) or None,
+                                "branch_id": data["branch_id"],
+                                "branch_title": branch.get("title", data["branch_id"]),
+                                "cat_id": data.get("cat_id", "other"),
+                                "service_id": ",".join(str(x) for x in selected_ids) or str(yclients_rec_id),
+                                "service_title": summary["titles_inline"],
+                                "price": summary["total_price_num"],
+                                "duration": summary["total_duration"],
+                                "master_id": master_id,
+                                "master_name": master_name,
+                                "visit_date": data["visit_date"],
+                                "visit_time": data["visit_time"],
+                                "created_notify_sent": 1,
+                                "yclients_record_id": yclients_rec_id
+                            }
+                        )
+                except Exception as db_err:
+                    logging.exception(f"Ошибка сохранения записи в БД после создания YCLIENTS #{yclients_rec_id}: {db_err}")
+                    try:
+                        rolled_back = await yclients_api.delete_yclients_record(data["branch_id"], yclients_rec_id)
+                    except Exception:
+                        rolled_back = False
+                    await state.clear()
+                    rollback_note = (
+                        "Запись в YCLIENTS автоматически отменена (откат выполнен)."
+                        if rolled_back
+                        else f"⚠️ **КРИТИЧНО:** не удалось откатить запись YCLIENTS `#{yclients_rec_id}` — проверьте CRM вручную!"
                     )
-                except Exception:
-                    pass
-                await call.answer(
-                    "⚠️ Технический сбой при сохранении записи. Пожалуйста, попробуйте ещё раз или свяжитесь с администратором.",
-                    show_alert=True
-                )
-                answered = True
-                await _safe_edit_message(
-                    call,
-                    "⚠️ Не удалось завершить оформление из-за технического сбоя. Пожалуйста, выберите время заново или напишите администратору."
-                )
-                return
+                    try:
+                        await notify_admins(
+                            call.bot,
+                            f"🚨 **Сбой БД при сохранении записи · Sahar&Vosk**\n"
+                            f"Клиент: {escape_md(data['client_name'])} (`{data['phone']}`)\n"
+                            f"Студия: {escape_md(branch.get('title', data['branch_id']))}, {formatted_date} в {data['visit_time']}\n"
+                            f"{rollback_note}"
+                        )
+                    except Exception:
+                        pass
+                    await call.answer(
+                        "⚠️ Технический сбой при сохранении записи. Пожалуйста, попробуйте ещё раз или свяжитесь с администратором.",
+                        show_alert=True
+                    )
+                    answered = True
+                    await _safe_edit_message(
+                        call,
+                        "⚠️ Не удалось завершить оформление из-за технического сбоя. Пожалуйста, выберите время заново или напишите администратору."
+                    )
+                    return
+            finally:
+                db.end_yc_record_creation(yclients_rec_id)
 
             # Сбрасываем FSM сразу после фиксации записи в БД, чтобы повторный клик не дублировал визит
             await state.clear()

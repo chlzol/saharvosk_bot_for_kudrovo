@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import contextvars
 import logging
 import re
 import time
@@ -31,9 +32,19 @@ logger = logging.getLogger(__name__)
 
 MSK_TZ = timezone(timedelta(hours=3))
 
-# Локи для защиты от гонки по yclients_record_id
-_dedup_locks: dict[str, asyncio.Lock] = {}
-_dedup_waiters: dict[str, int] = {}
+# Локи для защиты от гонки по yclients_record_id (единые с finalize_booking в database.db)
+_dedup_locks = db._yc_record_locks
+_dedup_waiters = db._yc_record_waiters
+
+UPDATE_NOTIFY_DEBOUNCE_SECONDS: float = 8.0
+_RECENT_COMPLETED_CANCEL_WINDOW_SEC: float = 6 * 3600.0
+_pending_update_notify_tasks: dict[int, tuple[asyncio.Task, asyncio.Event]] = {}
+_deferred_notify_var: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar(
+    "_deferred_notify_var", default=None
+)
+_in_flight_waited_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_in_flight_waited_var", default=False
+)
 
 # Кэш недавно удалённых/отменённых yclients_record_id (защита от out-of-order delete -> create)
 _recently_deleted_yclients_ids: dict[str, float] = {}
@@ -465,6 +476,172 @@ def _get_branch_address(branch_id: str) -> str:
     return branch.get("address", "г. Кудрово")
 
 
+def _is_recently_completed(existing: dict | None) -> bool:
+    """Проверяет, завершился ли визит недавно (в пределах последних 6 часов), чтобы догнать отмену/неявку."""
+    if not existing or existing.get("status") != "completed":
+        return False
+    visit_dt = db._parse_visit_dt_naive(existing.get("visit_date"), existing.get("visit_time"))
+    if not visit_dt:
+        return False
+    try:
+        dur = int(existing.get("duration") or 30)
+    except (ValueError, TypeError):
+        dur = 30
+    if dur <= 0:
+        dur = 30
+    end_dt = visit_dt + timedelta(minutes=dur)
+    now = db.now_msk()
+    if now.tzinfo is not None:
+        now = now.astimezone(MSK_TZ).replace(tzinfo=None)
+    elapsed = (now - end_dt).total_seconds()
+    return -300.0 <= elapsed <= _RECENT_COMPLETED_CANCEL_WINDOW_SEC
+
+
+def _cancel_debounced_update_notify(appointment_id: int | None) -> None:
+    if not appointment_id:
+        return
+    entry = _pending_update_notify_tasks.pop(int(appointment_id), None)
+    if entry is not None:
+        task, _ = entry
+        if not task.done():
+            task.cancel()
+
+
+async def _deliver_latest_update_notify(bot: Bot, appointment_id: int, branch_id: str) -> None:
+    latest = await db.get_appointment_by_id(appointment_id)
+    if not latest or latest.get("status") != "active":
+        return
+
+    telegram_id = latest.get("telegram_id")
+    has_tg = bool(telegram_id is not None and int(telegram_id) > 0)
+    eff_branch_id = latest.get("branch_id") or branch_id
+    branch_title = _get_branch_title(eff_branch_id)
+    branch_address = _get_branch_address(eff_branch_id)
+    visit_date = str(latest.get("visit_date") or "")
+    visit_time = db.normalize_time_str(latest.get("visit_time"))
+    master_name = latest.get("master_name") or "Специалист"
+    service_title = latest.get("service_title") or "Услуга"
+    duration_min = int(latest.get("duration") or 30)
+    try:
+        formatted_date = date.fromisoformat(visit_date).strftime("%d.%m.%Y")
+    except Exception:
+        formatted_date = visit_date
+
+    kb = None
+    if has_tg:
+        google_cal_url = ch.generate_google_calendar_url(
+            title=f"Sahar&Vosk — {service_title}",
+            visit_date=visit_date,
+            visit_time=visit_time,
+            duration_min=duration_min,
+            location=branch_address,
+            description=(
+                f"Специалист: {master_name}\n"
+                f"Студия: Sahar&Vosk · {branch_title}\n"
+                f"Адрес: {branch_address}\n"
+                f"Телефон: +7 (812) 988-98-53"
+            ),
+        )
+        kb = ikb.appointment_manage_kb(
+            appointment_id,
+            branch_id=eff_branch_id,
+            google_cal_url=google_cal_url,
+        )
+
+    await deliver_channel_notification(
+        bot,
+        telegram_id=telegram_id,
+        phone=latest.get("client_phone") or latest.get("phone"),
+        tg_step_key="webhook_record_updated",
+        tg_kwargs={
+            "appointment_id": appointment_id,
+            "branch_title": db.escape_md(branch_title),
+            "services_list": db.escape_md(service_title),
+            "service_title": db.escape_md(service_title),
+            "master_name": db.escape_md(master_name),
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": visit_time,
+        },
+        tg_reply_markup=kb,
+        max_step_key="max_record_updated",
+        max_kwargs={
+            "client_name": latest.get("client_name") or "Гость",
+            "branch_title": branch_title,
+            "services_list": service_title,
+            "service_title": service_title,
+            "master_name": master_name,
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": visit_time,
+        },
+        allow_tg=has_tg,
+        allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
+        context_label=f"обновление записи #{appointment_id} (webhook)",
+    )
+
+
+async def _debounced_update_worker(
+    appointment_id: int,
+    bot: Bot,
+    branch_id: str,
+    flush_event: asyncio.Event,
+) -> None:
+    cur_task = asyncio.current_task()
+    try:
+        delay = float(UPDATE_NOTIFY_DEBOUNCE_SECONDS)
+        if delay > 0 and not flush_event.is_set():
+            try:
+                await asyncio.wait_for(flush_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+        entry = _pending_update_notify_tasks.get(appointment_id)
+        if entry is not None and entry[0] is cur_task:
+            _pending_update_notify_tasks.pop(appointment_id, None)
+        await _deliver_latest_update_notify(bot, appointment_id, branch_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning("Webhook: ошибка отложенного уведомления об изменении #%s: %s", appointment_id, e)
+    finally:
+        entry = _pending_update_notify_tasks.get(appointment_id)
+        if entry is not None and entry[0] is cur_task:
+            _pending_update_notify_tasks.pop(appointment_id, None)
+
+
+def _schedule_debounced_update_notify(bot: Bot, appointment_id: int, branch_id: str) -> None:
+    app_key = int(appointment_id)
+    _cancel_debounced_update_notify(app_key)
+    flush_event = asyncio.Event()
+    task = asyncio.create_task(_debounced_update_worker(app_key, bot, branch_id, flush_event))
+    _pending_update_notify_tasks[app_key] = (task, flush_event)
+
+
+async def flush_pending_update_notifications(timeout: float = 10.0) -> None:
+    """Дожидается доставки всех отложенных update-уведомлений (используется при shutdown и в тестах)."""
+    items = list(_pending_update_notify_tasks.values())
+    if not items:
+        return
+    tasks = []
+    for task, ev in items:
+        ev.set()
+        if not task.done():
+            tasks.append(task)
+    if tasks:
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+
+
+def cancel_pending_update_notifications() -> int:
+    """Отменяет все ожидающие дебаунс-задачи обновления."""
+    cancelled = 0
+    for app_id in list(_pending_update_notify_tasks.keys()):
+        entry = _pending_update_notify_tasks.pop(app_id, None)
+        if entry is not None and not entry[0].done():
+            entry[0].cancel()
+            cancelled += 1
+    return cancelled
+
+
 async def _send_created_notification(
     bot: Bot,
     *,
@@ -519,7 +696,7 @@ async def _send_created_notification(
             google_cal_url=google_cal_url,
         )
 
-    await deliver_channel_notification(
+    tg_ok, _, max_ok = await deliver_channel_notification(
         bot,
         telegram_id=telegram_id,
         phone=norm_phone,
@@ -558,6 +735,64 @@ async def _send_created_notification(
         allow_max=allow_max,
         context_label=f"создание записи #{appointment_id} (webhook)",
     )
+    if not tg_ok and not max_ok:
+        await db.release_appointment_created_notify(appointment_id)
+
+
+async def _send_deleted_notification(bot: Bot, existing: dict, branch_id: str) -> None:
+    telegram_id = existing.get("telegram_id")
+    branch_title = _get_branch_title(branch_id)
+    formatted_date = date.fromisoformat(existing["visit_date"]).strftime("%d.%m.%Y")
+    await deliver_channel_notification(
+        bot,
+        telegram_id=telegram_id,
+        phone=existing.get("client_phone") or existing.get("phone"),
+        tg_step_key="webhook_record_cancelled",
+        tg_kwargs={
+            "appointment_id": existing["id"],
+            "branch_title": db.escape_md(branch_title),
+            "services_list": db.escape_md(existing["service_title"]),
+            "service_title": db.escape_md(existing["service_title"]),
+            "master_name": db.escape_md(existing["master_name"]),
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": existing["visit_time"],
+        },
+        tg_reply_markup=ikb.repeat_booking_kb(has_past_visit=True),
+        max_step_key="max_record_cancelled",
+        max_kwargs={
+            "client_name": existing.get("client_name") or "Гость",
+            "branch_title": branch_title,
+            "services_list": existing["service_title"],
+            "service_title": existing["service_title"],
+            "master_name": existing["master_name"],
+            "visit_date": formatted_date,
+            "formatted_date": formatted_date,
+            "visit_time": existing["visit_time"],
+        },
+        allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
+        context_label=f"отмена записи #{existing['id']} (webhook)",
+    )
+
+
+async def _dispatch_webhook_notify(notify_spec: dict | None, bot: Bot) -> None:
+    """Выполняет отправку/планирование уведомлений строго вне per-record lock."""
+    if not notify_spec:
+        return
+    kind = notify_spec.get("kind")
+    if kind == "created":
+        await _send_created_notification(
+            bot,
+            appointment_id=notify_spec["appointment_id"],
+            branch_id=notify_spec["branch_id"],
+            record_data=notify_spec["record_data"],
+            telegram_id=notify_spec.get("telegram_id"),
+            phone=notify_spec.get("phone"),
+        )
+    elif kind == "deleted":
+        await _send_deleted_notification(bot, notify_spec["existing"], notify_spec["branch_id"])
+    elif kind == "updated":
+        _schedule_debounced_update_notify(bot, notify_spec["appointment_id"], notify_spec["branch_id"])
 
 
 async def handle_webhook_event(payload: dict, bot: Bot):
@@ -592,13 +827,15 @@ async def handle_webhook_event(payload: dict, bot: Bot):
 
         yclients_record_id = record_data["yclients_record_id"]
 
-        # Антидубль и защита от race conditions через per-record блокировку
-        lock_key = f"wh_{yclients_record_id}"
-        lock = _dedup_locks.setdefault(lock_key, asyncio.Lock())
-        _dedup_waiters[lock_key] = _dedup_waiters.get(lock_key, 0) + 1
+        in_flight_waited = False
+        if not (record_data["deleted"] or record_data["attendance"] == -1 or status == "delete") and status != "update":
+            in_flight_waited = await db.wait_for_yc_record_creation(yclients_record_id, timeout=15.0)
 
+        deferred_slot: list[dict] = []
+        tok_defer = _deferred_notify_var.set(deferred_slot)
+        tok_wait = _in_flight_waited_var.set(in_flight_waited)
         try:
-            async with lock:
+            async with db.hold_yc_record_lock(yclients_record_id):
                 if record_data["deleted"] or record_data["attendance"] == -1 or status == "delete":
                     await _handle_delete(record_data, branch_id, bot)
                 elif status == "create":
@@ -612,31 +849,53 @@ async def handle_webhook_event(payload: dict, bot: Bot):
                     else:
                         await _handle_create(record_data, branch_id, bot)
         finally:
-            # Корректная очистка лока: удаляем только когда все задачи на этом ключе завершились
-            _dedup_waiters[lock_key] = max(0, _dedup_waiters.get(lock_key, 1) - 1)
-            if _dedup_waiters.get(lock_key, 0) <= 0:
-                _dedup_waiters.pop(lock_key, None)
-                _dedup_locks.pop(lock_key, None)
+            _in_flight_waited_var.reset(tok_wait)
+            _deferred_notify_var.reset(tok_defer)
+
+        for notify_spec in deferred_slot:
+            await _dispatch_webhook_notify(notify_spec, bot)
     except Exception:
         _telemetry["errors"] = int(_telemetry["errors"]) + 1
         raise
 
 
 async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
-    """Обработка события status == 'create'."""
+    """Обработка события status == 'create' с ожиданием in-flight и отправкой вне лока."""
+    yclients_record_id = record_data["yclients_record_id"]
+    holder = _deferred_notify_var.get()
+    if holder is not None:
+        notify_spec = await _handle_create_db(record_data, branch_id, bot, skip_sleep=_in_flight_waited_var.get())
+        if notify_spec:
+            holder.append(notify_spec)
+        return
+    waited = await db.wait_for_yc_record_creation(yclients_record_id, timeout=15.0)
+    async with db.hold_yc_record_lock(yclients_record_id):
+        notify_spec = await _handle_create_db(record_data, branch_id, bot, skip_sleep=waited)
+    await _dispatch_webhook_notify(notify_spec, bot)
+
+
+async def _handle_create_db(
+    record_data: dict,
+    branch_id: str,
+    bot: Bot,
+    *,
+    skip_sleep: bool = False,
+) -> dict | None:
+    """Внутренняя БД-часть обработки create под per-record локом."""
     yclients_record_id = record_data["yclients_record_id"]
 
     if _is_recently_deleted(yclients_record_id):
         logger.info("Webhook CREATE: запись #%s недавно отменена/удалена (out-of-order tombstone), пропускаем", yclients_record_id)
-        return
+        return None
 
-    # Задержка 2.5 сек для защиты от гонки с записью, создаваемой самим ботом
-    await asyncio.sleep(2.5)
+    # Задержка 2.5 сек для защиты от гонки с записью, создаваемой самим ботом (если не ждали in-flight)
+    if not skip_sleep:
+        await asyncio.sleep(2.5)
 
     # 1. Если запись помечена на удаление или клиент не пришёл — игнорируем (плюс повторная проверка tombstone после sleep)
     if record_data["deleted"] or record_data["attendance"] == -1 or _is_recently_deleted(yclients_record_id):
         logger.info("Webhook CREATE: запись #%s отменена/удалена, игнорируем", yclients_record_id)
-        return
+        return None
 
     # 2. Если визит уже в прошлом — игнорируем
     if _is_past_datetime(record_data["visit_date"], record_data["visit_time"]):
@@ -646,7 +905,7 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
             record_data["visit_date"],
             record_data["visit_time"],
         )
-        return
+        return None
 
     # 3. Проверяем, есть ли уже запись по yclients_record_id
     existing = await _get_appointment_by_yclients_id(yclients_record_id)
@@ -670,7 +929,7 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
             yclients_record_id,
             existing["id"],
         )
-        return
+        return None
 
     # 4. Нормализация телефона и поиск пользователя в Telegram-боте
     phone_last10 = normalize_phone(record_data["client_phone"])
@@ -681,7 +940,7 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
             record_data["client_phone"],
             yclients_record_id,
         )
-        return
+        return None
 
     user = await find_user_by_phone(phone_last10)
     if not user:
@@ -690,9 +949,9 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
                 "Webhook CREATE: клиент с телефоном ***%s не зарегистрирован в боте Sahar&Vosk",
                 phone_last10[-4:],
             )
-            return
+            return None
 
-        # Клиент без Telegram, но включён мессенджер MAX: сохраняем запись только для напоминаний (без приветственного сообщения)
+        # Клиент без Telegram, но включён мессенджер MAX: сохраняем запись
         dup_max = await _find_duplicate_appointment(
             None,
             branch_id,
@@ -713,7 +972,7 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
                         (yclients_record_id, dup_max["id"]),
                     )
                     await conn.commit()
-            return
+            return None
 
         branch_title = _get_branch_title(branch_id)
         max_app_data = {
@@ -734,7 +993,11 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
             "visit_time": record_data["visit_time"],
             "yclients_record_id": yclients_record_id,
         }
-        appointment_id = await db.create_appointment(max_app_data)
+        try:
+            appointment_id = await db.create_appointment(max_app_data)
+        except aiosqlite.IntegrityError:
+            logger.info("Webhook CREATE (MAX): запись #%s уже вставлена конкурентно, дедупликация", yclients_record_id)
+            return None
         _telemetry["created"] = int(_telemetry["created"]) + 1
         logger.info(
             "Webhook CREATE (MAX): сохранена запись #%s (YCLIENTS #%s) без Telegram для ***%s",
@@ -747,15 +1010,14 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
         except Exception as e:
             logger.error("Webhook (MAX): ошибка постановки напоминаний для записи #%s: %s", appointment_id, e)
 
-        await _send_created_notification(
-            bot,
-            appointment_id=appointment_id,
-            branch_id=branch_id,
-            record_data=record_data,
-            telegram_id=None,
-            phone=client_phone_e164,
-        )
-        return
+        return {
+            "kind": "created",
+            "appointment_id": appointment_id,
+            "branch_id": branch_id,
+            "record_data": record_data,
+            "telegram_id": None,
+            "phone": client_phone_e164,
+        }
 
     telegram_id = user["telegram_id"]
 
@@ -789,11 +1051,10 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
                     await schedule_appointment_reminders(bot, dup["id"])
                 except Exception as e:
                     logger.error("Webhook: ошибка обновления напоминаний #%s: %s", dup["id"], e)
-        return
+        return None
 
     # 6. Сохраняем новую запись в БД
     branch_title = _get_branch_title(branch_id)
-    branch_address = _get_branch_address(branch_id)
     user_phone = user.get("phone") or record_data["client_phone"]
     client_phone_norm = db.normalize_client_phone(user_phone) or client_phone_e164
 
@@ -815,7 +1076,11 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
         "visit_time": record_data["visit_time"],
         "yclients_record_id": yclients_record_id,
     }
-    appointment_id = await db.create_appointment(app_data)
+    try:
+        appointment_id = await db.create_appointment(app_data)
+    except aiosqlite.IntegrityError:
+        logger.info("Webhook CREATE: запись #%s уже вставлена конкурентно, дедупликация", yclients_record_id)
+        return None
     _telemetry["created"] = int(_telemetry["created"]) + 1
     logger.info(
         "Webhook CREATE: сохранена внешняя запись #%s (YCLIENTS #%s) для user=%s",
@@ -830,38 +1095,50 @@ async def _handle_create(record_data: dict, branch_id: str, bot: Bot):
     except Exception as e:
         logger.error("Webhook: ошибка постановки напоминаний для записи #%s: %s", appointment_id, e)
 
-    # 8. Единая доставка уведомления о создании записи (TG и/или MAX)
-    await _send_created_notification(
-        bot,
-        appointment_id=appointment_id,
-        branch_id=branch_id,
-        record_data=record_data,
-        telegram_id=telegram_id,
-        phone=client_phone_norm or user_phone,
-    )
+    return {
+        "kind": "created",
+        "appointment_id": appointment_id,
+        "branch_id": branch_id,
+        "record_data": record_data,
+        "telegram_id": telegram_id,
+        "phone": client_phone_norm or user_phone,
+    }
 
 
 async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
-    """Обработка события status == 'update'."""
+    """Обработка события status == 'update' с дебаунсом и отправкой вне лока."""
+    yclients_record_id = record_data["yclients_record_id"]
+    holder = _deferred_notify_var.get()
+    if holder is not None:
+        notify_spec = await _handle_update_db(record_data, branch_id, bot)
+        if notify_spec:
+            holder.append(notify_spec)
+        return
+    async with db.hold_yc_record_lock(yclients_record_id):
+        notify_spec = await _handle_update_db(record_data, branch_id, bot)
+    await _dispatch_webhook_notify(notify_spec, bot)
+
+
+async def _handle_update_db(record_data: dict, branch_id: str, bot: Bot) -> dict | None:
+    """Внутренняя БД-часть обработки update."""
     yclients_record_id = record_data["yclients_record_id"]
 
     # 1. Если в update пришло deleted или attendance == -1 — это отмена
     if record_data["deleted"] or record_data["attendance"] == -1:
-        await _handle_delete(record_data, branch_id, bot)
-        return
+        return await _handle_delete_db(record_data, branch_id, bot)
 
     existing = await _get_appointment_by_yclients_id(yclients_record_id)
     if not existing:
         # Если записи ещё нет в БД, но телефон найден — подхватываем как новую
         if not _is_past_datetime(record_data["visit_date"], record_data["visit_time"]):
             logger.info("Webhook UPDATE: запись #%s не найдена в БД, подхватываем как новую", yclients_record_id)
-            await _handle_create(record_data, branch_id, bot)
-        return
+            return await _handle_create_db(record_data, branch_id, bot)
+        return None
 
-    # Если запись уже отменена или завершена
+    # Если запись уже отменена, перенесена или завершена
     if existing["status"] in ("cancelled", "rescheduled", "completed"):
         logger.info("Webhook UPDATE: запись #%s имеет статус '%s', пропускаем", existing["id"], existing["status"])
-        return
+        return None
 
     norm_rec_time = db.normalize_time_str(record_data["visit_time"])
     record_data["visit_time"] = norm_rec_time
@@ -911,12 +1188,12 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
         or attach_tg_user
     ):
         logger.info("Webhook UPDATE: запись #%s без изменений расписания", existing["id"])
-        return
+        return None
 
     # Если перенос на дату в прошлом — не применяем
     if (date_changed or time_changed) and _is_past_datetime(record_data["visit_date"], record_data["visit_time"]):
         logger.info("Webhook UPDATE: новая дата визита #%s уже в прошлом, пропускаем", existing["id"])
-        return
+        return None
 
     # Обновляем БД
     update_fields = {}
@@ -987,10 +1264,11 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
         update_fields["price"] = record_data["total_price"]
     if duration_changed:
         update_fields["duration"] = record_data["total_duration"]
+        existing["duration"] = record_data["total_duration"]
 
     if not update_fields:
         logger.info("Webhook UPDATE: запись #%s без обновляемых полей в БД", existing["id"])
-        return
+        return None
 
     async with db._connect() as conn:
         set_clause = ", ".join(f"{k} = ?" for k in update_fields)
@@ -1010,75 +1288,40 @@ async def _handle_update(record_data: dict, branch_id: str, bot: Bot):
         except Exception as e:
             logger.error("Webhook: ошибка пересоздания напоминаний #%s: %s", existing["id"], e)
 
-    # Уведомляем клиента через единый роутер TG / MAX, только если поменялись дата, время или специалист
-    if date_changed or time_changed or master_changed:
-        branch_title = _get_branch_title(branch_id)
-        branch_address = _get_branch_address(branch_id)
-        new_date = record_data["visit_date"] if date_changed else existing["visit_date"]
-        new_time = record_data["visit_time"] if time_changed else existing["visit_time"]
-        new_master = record_data["master_name"] if master_changed else existing["master_name"]
-        new_services = record_data["services_list"] if service_changed else existing["service_title"]
-        formatted_date = date.fromisoformat(new_date).strftime("%d.%m.%Y")
-
-        kb = None
-        if has_tg:
-            google_cal_url = ch.generate_google_calendar_url(
-                title=f"Sahar&Vosk — {new_services}",
-                visit_date=new_date,
-                visit_time=new_time,
-                duration_min=existing.get("duration", 30),
-                location=branch_address,
-                description=(
-                    f"Специалист: {new_master}\n"
-                    f"Студия: Sahar&Vosk · {branch_title}\n"
-                    f"Адрес: {branch_address}\n"
-                    f"Телефон: +7 (812) 988-98-53"
-                ),
-            )
-            kb = ikb.appointment_manage_kb(
-                existing["id"],
-                branch_id=branch_id,
-                google_cal_url=google_cal_url,
-            )
-
-        await deliver_channel_notification(
-            bot,
-            telegram_id=existing.get("telegram_id"),
-            phone=existing.get("client_phone") or existing.get("phone"),
-            tg_step_key="webhook_record_updated",
-            tg_kwargs={
-                "appointment_id": existing["id"],
-                "branch_title": db.escape_md(branch_title),
-                "services_list": db.escape_md(new_services),
-                "service_title": db.escape_md(new_services),
-                "master_name": db.escape_md(new_master),
-                "visit_date": formatted_date,
-                "formatted_date": formatted_date,
-                "visit_time": new_time,
-            },
-            tg_reply_markup=kb,
-            max_step_key="max_record_updated",
-            max_kwargs={
-                "client_name": existing.get("client_name") or "Гость",
-                "branch_title": branch_title,
-                "services_list": new_services,
-                "service_title": new_services,
-                "master_name": new_master,
-                "visit_date": formatted_date,
-                "formatted_date": formatted_date,
-                "visit_time": new_time,
-            },
-            allow_tg=has_tg,
-            allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
-            context_label=f"обновление записи #{existing['id']} (webhook)",
-        )
+    # Уведомляем клиента (с дебаунсом) при изменении даты, времени или специалиста (либо обновляем активный таймер дебаунса)
+    should_notify = date_changed or time_changed or master_changed
+    has_pending_timer = int(existing["id"]) in _pending_update_notify_tasks
+    if phone_changed and not should_notify and has_pending_timer:
+        _cancel_debounced_update_notify(existing["id"])
+        return None
+    if (should_notify or has_pending_timer) and (has_tg or has_max):
+        return {
+            "kind": "updated",
+            "appointment_id": int(existing["id"]),
+            "branch_id": branch_id,
+        }
+    return None
 
 
 async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
+    """Обработка события status == 'delete' или отмены визита (отправка вне лока)."""
+    yclients_record_id = record_data["yclients_record_id"]
+    holder = _deferred_notify_var.get()
+    if holder is not None:
+        notify_spec = await _handle_delete_db(record_data, branch_id, bot)
+        if notify_spec:
+            holder.append(notify_spec)
+        return
+    async with db.hold_yc_record_lock(yclients_record_id):
+        notify_spec = await _handle_delete_db(record_data, branch_id, bot)
+    await _dispatch_webhook_notify(notify_spec, bot)
+
+
+async def _handle_delete_db(record_data: dict, branch_id: str, bot: Bot) -> dict | None:
     """
-    Обработка события status == 'delete' или отмены визита.
-    Если запись уже имеет статус cancelled или rescheduled (например, отменена
-    или перенесена самим клиентом через бота) — уведомление НЕ отправляется (защита от эхо-петель).
+    Внутренняя БД-часть обработки отмены/удаления.
+    Если запись cancelled или rescheduled — эхо-защита (пропускаем).
+    Если запись недавно завершена (completed в пределах окна) — закрываем в cancelled и снимаем остаточные задачи планировщика.
     """
     yclients_record_id = record_data["yclients_record_id"]
 
@@ -1086,16 +1329,38 @@ async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
     if not existing:
         _mark_recently_deleted(yclients_record_id)
         logger.info("Webhook DELETE: запись yclients_id=%s не найдена в БД, запоминаем tombstone и пропускаем", yclients_record_id)
-        return
+        return None
 
-    # Защита от эхо-петель и неактуальной отмены завершённого визита
-    if existing["status"] in ("cancelled", "rescheduled", "completed"):
+    # Защита от эхо-петель
+    if existing["status"] in ("cancelled", "rescheduled"):
         logger.info(
             "Webhook DELETE: запись #%s уже имеет статус '%s', пропускаем повторное уведомление",
             existing["id"],
             existing["status"],
         )
-        return
+        return None
+
+    if existing["status"] == "completed":
+        if _is_recently_completed(existing) and (record_data["deleted"] or record_data["attendance"] == -1):
+            _cancel_debounced_update_notify(existing["id"])
+            async with db._connect() as conn:
+                await conn.execute("UPDATE appointments SET status = 'cancelled' WHERE id = ?", (existing["id"],))
+                await conn.commit()
+            remove_appointment_reminders(existing["id"])
+            _telemetry["deleted"] = int(_telemetry["deleted"]) + 1
+            logger.info(
+                "Webhook DELETE: недавно завершённая запись #%s закрыта как cancelled (сняты остаточные задачи)",
+                existing["id"],
+            )
+        else:
+            logger.info(
+                "Webhook DELETE: запись #%s уже имеет статус 'completed', пропускаем",
+                existing["id"],
+            )
+        return None
+
+    # Отменяем отложенный update-таймер, если он ещё не сработал
+    _cancel_debounced_update_notify(existing["id"])
 
     # Помечаем запись как отменённую
     async with db._connect() as conn:
@@ -1107,37 +1372,8 @@ async def _handle_delete(record_data: dict, branch_id: str, bot: Bot):
     _telemetry["deleted"] = int(_telemetry["deleted"]) + 1
     logger.info("Webhook DELETE: запись #%s успешно отменена", existing["id"])
 
-    # Уведомляем гостя через единый роутер TG / MAX
-    telegram_id = existing.get("telegram_id")
-    branch_title = _get_branch_title(branch_id)
-    formatted_date = date.fromisoformat(existing["visit_date"]).strftime("%d.%m.%Y")
-    await deliver_channel_notification(
-        bot,
-        telegram_id=telegram_id,
-        phone=existing.get("client_phone") or existing.get("phone"),
-        tg_step_key="webhook_record_cancelled",
-        tg_kwargs={
-            "appointment_id": existing["id"],
-            "branch_title": db.escape_md(branch_title),
-            "services_list": db.escape_md(existing["service_title"]),
-            "service_title": db.escape_md(existing["service_title"]),
-            "master_name": db.escape_md(existing["master_name"]),
-            "visit_date": formatted_date,
-            "formatted_date": formatted_date,
-            "visit_time": existing["visit_time"],
-        },
-        tg_reply_markup=ikb.repeat_booking_kb(has_past_visit=True),
-        max_step_key="max_record_cancelled",
-        max_kwargs={
-            "client_name": existing.get("client_name") or "Гость",
-            "branch_title": branch_title,
-            "services_list": existing["service_title"],
-            "service_title": existing["service_title"],
-            "master_name": existing["master_name"],
-            "visit_date": formatted_date,
-            "formatted_date": formatted_date,
-            "visit_time": existing["visit_time"],
-        },
-        allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
-        context_label=f"отмена записи #{existing['id']} (webhook)",
-    )
+    return {
+        "kind": "deleted",
+        "existing": existing,
+        "branch_id": branch_id,
+    }

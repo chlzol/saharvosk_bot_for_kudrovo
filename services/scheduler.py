@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from datetime import datetime, date, timedelta, timezone
@@ -6,7 +7,7 @@ from apscheduler.triggers.cron import CronTrigger
 import config
 from config import ADMIN_IDS
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from database import db
 from services import booking_service as bs
@@ -136,6 +137,25 @@ async def _build_max_reminder_text(step_key: str, app: dict, formatted_date: str
     )
 
 
+_PERMANENT_TG_ERROR_MARKERS = (
+    "chat not found",
+    "user is deactivated",
+    "bot was blocked",
+    "blocked by the user",
+    "peer_id_invalid",
+    "forbidden",
+)
+
+
+def _is_permanent_tg_delivery_error(exc: Exception) -> bool:
+    if isinstance(exc, TelegramForbiddenError):
+        return True
+    if isinstance(exc, TelegramBadRequest):
+        low = str(exc).lower()
+        return any(marker in low for marker in _PERMANENT_TG_ERROR_MARKERS)
+    return False
+
+
 async def deliver_channel_notification(
     bot: Bot,
     *,
@@ -153,45 +173,61 @@ async def deliver_channel_notification(
 ) -> tuple[bool, bool, bool]:
     """
     Единая маршрутизация доставки уведомления в Telegram и MAX.
-    MAX_MODE=fallback: TG при наличии валидного telegram_id; MAX при отсутствии TG или ошибке TG.
+    MAX_MODE=fallback: TG при наличии валидного telegram_id; MAX при отсутствии аккаунта TG или постоянном отказе TG.
     MAX_MODE=always/both: отправляет и в TG (при наличии telegram_id), и в MAX (при наличии телефона).
-    Возвращает кортеж (tg_ok, tg_failed, max_ok).
+    Возвращает кортеж (tg_ok, tg_failed, max_ok), где tg_failed=True только при постоянной ошибке доставки TG.
     """
-    has_tg = False
-    if allow_tg and telegram_id is not None:
+    has_tg_account = False
+    if telegram_id is not None:
         try:
-            has_tg = int(telegram_id) > 0
+            has_tg_account = int(telegram_id) > 0
         except (ValueError, TypeError):
-            has_tg = False
+            has_tg_account = False
 
     norm_phone = db.normalize_client_phone(phone) if (allow_max and config.MAX_ENABLED) else ""
     has_max = bool(norm_phone)
 
     tg_ok = bool(already_sent_tg)
     tg_failed = False
-    if has_tg and not already_sent_tg and tg_step_key:
-        try:
-            await db.render_step_to_chat(
-                bot,
-                chat_id=int(telegram_id),
-                step_key=tg_step_key,
-                reply_markup=tg_reply_markup,
-                **(tg_kwargs or {}),
-            )
-            tg_ok = True
-        except TelegramForbiddenError as e:
-            tg_failed = True
-            logging.warning("Telegram заблокирован клиентом (%s): %s", context_label, e)
-        except TelegramBadRequest as e:
-            tg_failed = True
-            logging.warning("Ошибка Telegram при отправке (%s): %s", context_label, e)
-        except Exception as e:
-            tg_failed = True
-            logging.error("Ошибка отправки в Telegram (%s): %s", context_label, e)
+    if allow_tg and has_tg_account and not already_sent_tg and tg_step_key:
+        for attempt in range(2):
+            try:
+                await db.render_step_to_chat(
+                    bot,
+                    chat_id=int(telegram_id),
+                    step_key=tg_step_key,
+                    reply_markup=tg_reply_markup,
+                    **(tg_kwargs or {}),
+                )
+                tg_ok = True
+                break
+            except TelegramRetryAfter as e:
+                if attempt == 0:
+                    delay = min(float(getattr(e, "retry_after", 0.5) or 0.5) + 0.1, 5.0)
+                    logging.warning("Telegram RetryAfter (%s), пауза %.1fс перед повтором", context_label, delay)
+                    await asyncio.sleep(delay)
+                    continue
+                logging.warning("Временный лимит Telegram при отправке (%s): %s", context_label, e)
+            except (TelegramForbiddenError, TelegramBadRequest) as e:
+                if _is_permanent_tg_delivery_error(e):
+                    tg_failed = True
+                    logging.warning("Telegram заблокирован/недоступен (%s): %s", context_label, e)
+                    break
+                if attempt == 0:
+                    logging.warning("Временный BadRequest Telegram (%s), повтор: %s", context_label, e)
+                    await asyncio.sleep(0.3)
+                    continue
+                logging.warning("Ошибка Telegram при отправке (%s): %s", context_label, e)
+            except Exception as e:
+                if attempt == 0:
+                    logging.warning("Временный сетевой сбой Telegram (%s), повтор: %s", context_label, e)
+                    await asyncio.sleep(0.3)
+                    continue
+                logging.error("Ошибка отправки в Telegram (%s): %s", context_label, e)
 
     max_ok = False
     should_send_max = has_max and bool(max_step_key) and (
-        is_max_always_mode() or (not has_tg) or tg_failed
+        is_max_always_mode() or (not has_tg_account) or tg_failed
     )
     if should_send_max:
         try:
@@ -250,8 +286,9 @@ async def _is_appointment_still_valid(
         app.get("yclients_record_id")
     )
     if not yc_active:
-        await db.admin_cancel_appointment(app["id"])
-        remove_appointment_reminders(app["id"])
+        if app.get("status") == "active":
+            await db.admin_cancel_appointment(app["id"])
+            remove_appointment_reminders(app["id"])
         return False
 
     return True
@@ -284,18 +321,18 @@ async def send_24h_reminder(bot: Bot, appointment_id: int, force: bool = False):
     is_confirmed = bool(app.get("confirmed") == 1)
     client_name = str(app.get("client_name") or "Гость").strip() or "Гость"
 
-    await deliver_channel_notification(
+    tg_ok, _, max_ok = await deliver_channel_notification(
         bot,
         telegram_id=app.get("telegram_id"),
         phone=app.get("client_phone") or app.get("phone"),
         tg_step_key="rem_24h",
         tg_kwargs={
-            "address": address,
-            "service_title": app["service_title"],
-            "master_name": app["master_name"],
+            "address": db.escape_md(address),
+            "service_title": db.escape_md(app["service_title"]),
+            "master_name": db.escape_md(app["master_name"]),
             "formatted_date": formatted_date,
             "visit_time": display_time,
-            "branch_title": app["branch_title"],
+            "branch_title": db.escape_md(app["branch_title"]),
         },
         tg_reply_markup=ikb.reminder_24h_kb(appointment_id, is_confirmed=is_confirmed),
         max_step_key="max_rem_24h",
@@ -312,6 +349,8 @@ async def send_24h_reminder(bot: Bot, appointment_id: int, force: bool = False):
         },
         context_label=f"24ч напоминание #{appointment_id}",
     )
+    if not force and not tg_ok and not max_ok:
+        await db.release_appointment_reminder(appointment_id, "24h")
 
 
 async def send_1h_reminder(bot: Bot, appointment_id: int, force: bool = False):
@@ -341,17 +380,17 @@ async def send_1h_reminder(bot: Bot, appointment_id: int, force: bool = False):
     address = branch.get("address", app["branch_title"])
     client_name = str(app.get("client_name") or "Гость").strip() or "Гость"
 
-    await deliver_channel_notification(
+    tg_ok, _, max_ok = await deliver_channel_notification(
         bot,
         telegram_id=app.get("telegram_id"),
         phone=app.get("client_phone") or app.get("phone"),
         tg_step_key="rem_1h",
         tg_kwargs={
-            "address": address,
-            "service_title": app["service_title"],
-            "master_name": app["master_name"],
+            "address": db.escape_md(address),
+            "service_title": db.escape_md(app["service_title"]),
+            "master_name": db.escape_md(app["master_name"]),
             "visit_time": display_time,
-            "branch_title": app["branch_title"],
+            "branch_title": db.escape_md(app["branch_title"]),
         },
         tg_reply_markup=ikb.branch_route_kb(app["branch_id"]),
         max_step_key="max_rem_1h",
@@ -368,6 +407,8 @@ async def send_1h_reminder(bot: Bot, appointment_id: int, force: bool = False):
         },
         context_label=f"1ч напоминание #{appointment_id}",
     )
+    if not force and not tg_ok and not max_ok:
+        await db.release_appointment_reminder(appointment_id, "1h")
 
 
 async def send_aftercare_and_nps(bot: Bot, appointment_id: int, force: bool = False):
@@ -381,6 +422,11 @@ async def send_aftercare_and_nps(bot: Bot, appointment_id: int, force: bool = Fa
 
     if not force:
         if not await _is_appointment_still_valid(app, allow_completed=True, allow_max=True):
+            if app.get("status") == "completed" and not app.get("completed_notify_sent"):
+                end_dt_check = _visit_end_dt(app)
+                if end_dt_check is None or (now_msk() - end_dt_check).total_seconds() <= 21600:
+                    await db.mark_noshow_cancelled(appointment_id)
+                    remove_appointment_reminders(appointment_id)
             logging.info(f"Запись #{appointment_id} была отменена — уведомление о завершении визита НЕ отправляется.")
             return
 
@@ -398,25 +444,25 @@ async def send_aftercare_and_nps(bot: Bot, appointment_id: int, force: bool = Fa
             logging.info(f"Уведомление о завершении визита #{appointment_id} уже отправлено — пропуск дубля.")
             await db.mark_appointment_completed(appointment_id)
             return
-        await db.mark_appointment_completed(appointment_id)
 
     allow_tg_nps = has_tg and (force or not await db.has_review_for_appointment(appointment_id))
+    expect_delivery = allow_tg_nps or (has_max and (is_max_always_mode() or not has_tg))
     formatted_date = date.fromisoformat(app["visit_date"]).strftime("%d.%m.%Y")
     display_time = db.normalize_time_str(app.get("visit_time"))
     branch = bs.get_branches().get(app["branch_id"], {})
     address = branch.get("address", app["branch_title"])
     client_name = str(app.get("client_name") or "Гость").strip() or "Гость"
 
-    await deliver_channel_notification(
+    tg_ok, _, max_ok = await deliver_channel_notification(
         bot,
         telegram_id=app.get("telegram_id"),
         phone=app.get("client_phone") or app.get("phone"),
         tg_step_key="nps_request",
         tg_kwargs={
-            "client_name": client_name,
-            "branch_title": app["branch_title"],
-            "service_title": app["service_title"],
-            "master_name": app["master_name"],
+            "client_name": db.escape_md(client_name),
+            "branch_title": db.escape_md(app["branch_title"]),
+            "service_title": db.escape_md(app["service_title"]),
+            "master_name": db.escape_md(app["master_name"]),
             "visit_date": formatted_date,
             "visit_time": display_time,
         },
@@ -437,6 +483,11 @@ async def send_aftercare_and_nps(bot: Bot, appointment_id: int, force: bool = Fa
         allow_max=True,
         context_label=f"завершение визита #{appointment_id}",
     )
+    if not force:
+        if expect_delivery and not tg_ok and not max_ok:
+            await db.release_appointment_completed_notify(appointment_id)
+        else:
+            await db.mark_appointment_completed(appointment_id)
 
 
 async def send_repeat_reminder(bot: Bot, appointment_id: int, force: bool = False):
@@ -468,9 +519,9 @@ async def send_repeat_reminder(bot: Bot, appointment_id: int, force: bool = Fals
             step_key="rem_repeat",
             reply_markup=ikb.repeat_booking_kb(has_past_visit=True),
             days=days,
-            service_title=app["service_title"],
-            master_name=app["master_name"],
-            branch_title=app["branch_title"]
+            service_title=db.escape_md(app["service_title"]),
+            master_name=db.escape_md(app["master_name"]),
+            branch_title=db.escape_md(app["branch_title"])
         )
     except Exception as e:
         logging.error(f"Ошибка отправки повторного напоминания #{appointment_id}: {e}")
@@ -498,10 +549,10 @@ async def schedule_appointment_reminders(bot: Bot, appointment_id: int):
     now = now_msk()
     duration_min = int(app.get("duration", 30) or 30)
 
-    if app["status"] == "active":
+    if app["status"] == "active" and now < visit_dt:
         if not app.get("rem_24h_sent"):
             dt_24h = visit_dt - timedelta(hours=24)
-            if dt_24h > now:
+            if dt_24h > now or 0 <= (now - dt_24h).total_seconds() <= 1800:
                 scheduler.add_job(
                     send_24h_reminder,
                     trigger="date",
@@ -514,7 +565,7 @@ async def schedule_appointment_reminders(bot: Bot, appointment_id: int):
 
         if not app.get("rem_1h_sent"):
             dt_1h = visit_dt - timedelta(hours=1)
-            if dt_1h > now:
+            if dt_1h > now or 0 <= (now - dt_1h).total_seconds() <= 1800:
                 scheduler.add_job(
                     send_1h_reminder,
                     trigger="date",
@@ -570,18 +621,19 @@ async def send_weekly_digest_job(bot: Bot):
     text = await db.build_management_digest_text(start_date=start_date, end_date=end_date, is_weekly=True)
     all_admins = await db.get_all_admin_ids(ADMIN_IDS)
 
+    safe_digest = db._clip_utf16(text, 4096)
     for admin_id in all_admins:
         try:
             await bot.send_message(
                 chat_id=admin_id,
-                text=text[:4096],
+                text=safe_digest,
                 parse_mode="Markdown"
             )
         except TelegramBadRequest:
             try:
                 await bot.send_message(
                     chat_id=admin_id,
-                    text=text[:4096]
+                    text=safe_digest
                 )
             except Exception as e:
                 logging.warning(f"Не удалось доставить еженедельный дайджест администратору {admin_id}: {e}")

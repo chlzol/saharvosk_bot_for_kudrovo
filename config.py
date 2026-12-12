@@ -60,7 +60,7 @@ YCLIENTS_COMPANIES = {
 
 # --- Настройки встроенного HTTP-сервера для приёма вебхуков YCLIENTS ---
 YCLIENTS_WEBHOOK_ENABLED = _parse_bool("YCLIENTS_WEBHOOK_ENABLED", default=True)
-YCLIENTS_WEBHOOK_HOST = (os.getenv("YCLIENTS_WEBHOOK_HOST") or "0.0.0.0").strip()
+YCLIENTS_WEBHOOK_HOST = (os.getenv("YCLIENTS_WEBHOOK_HOST") or "127.0.0.1").strip()
 _raw_wh_port = _parse_int("YCLIENTS_WEBHOOK_PORT", 8080)
 YCLIENTS_WEBHOOK_PORT = _raw_wh_port if 1 <= _raw_wh_port <= 65535 else 8080
 YCLIENTS_WEBHOOK_SECRET = (os.getenv("YCLIENTS_WEBHOOK_SECRET") or "").strip()

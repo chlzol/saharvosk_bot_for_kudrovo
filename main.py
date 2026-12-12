@@ -32,9 +32,13 @@ async def _safe_process_webhook(payload: dict, bot: Bot):
 
 
 def _extract_client_ip(request: web.Request) -> str:
-    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    real_ip = (request.headers.get("X-Real-IP") or "").strip()
-    return forwarded or real_ip or getattr(request, "remote", None) or "unknown"
+    remote = (getattr(request, "remote", None) or "").strip()
+    if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        real_ip = (request.headers.get("X-Real-IP") or "").strip()
+        if forwarded or real_ip:
+            return forwarded or real_ip
+    return remote or "unknown"
 
 
 async def _parse_webhook_payload(request: web.Request) -> tuple[dict | None, int]:
@@ -99,7 +103,9 @@ async def yclients_webhook_handler(request: web.Request) -> web.Response:
         or request.headers.get("X-Hook-Secret")
     )
     expected_secret = config.YCLIENTS_WEBHOOK_SECRET
-    if not expected_secret or not secret or not hmac.compare_digest(str(secret), str(expected_secret)):
+    secret_bytes = str(secret or "").encode("utf-8")
+    expected_bytes = str(expected_secret or "").encode("utf-8")
+    if not expected_secret or not secret or not hmac.compare_digest(secret_bytes, expected_bytes):
         webhook_handler.record_webhook_auth_rejected()
         reason = "secret not configured" if not expected_secret else ("missing secret" if not secret else "invalid secret")
         logging.warning("Webhook %s from %s -> 403 Forbidden (%s)", request.method, client_ip, reason)
@@ -174,6 +180,15 @@ async def shutdown_resources(bot: Bot | None, web_runner: web.AppRunner | None =
             logging.warning("Ошибка ожидания фоновых задач при остановке: %s", e)
 
     try:
+        await asyncio.wait_for(webhook_handler.flush_pending_update_notifications(timeout=2.0), timeout=2.5)
+    except (Exception, asyncio.CancelledError) as e:
+        logging.warning("Ошибка/таймаут завершения отложенных уведомлений вебхука: %s", e)
+        try:
+            webhook_handler.cancel_pending_update_notifications()
+        except Exception:
+            pass
+
+    try:
         if scheduler.running:
             scheduler.shutdown(wait=False)
     except (Exception, asyncio.CancelledError) as e:
@@ -234,7 +249,7 @@ async def main():
             app.router.add_post("/yclients/webhook", yclients_webhook_handler)
             app.router.add_post("/yclients/webhook/{secret}", yclients_webhook_handler)
 
-            web_runner = web.AppRunner(app)
+            web_runner = web.AppRunner(app, access_log=None)
             await web_runner.setup()
             site = web.TCPSite(web_runner, host=config.YCLIENTS_WEBHOOK_HOST, port=config.YCLIENTS_WEBHOOK_PORT)
             await site.start()

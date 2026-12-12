@@ -1499,16 +1499,14 @@ def get_available_times(date_str: str, booked_slots: list[str] | None = None) ->
     if target_date < now.date():
         return []
 
-    if target_date > now.date():
-        return [slot for slot in BASE_TIME_SLOTS if slot not in booked]
-
     min_allowed_dt = now + timedelta(minutes=30)
+    base_day = datetime(target_date.year, target_date.month, target_date.day)
     valid_slots = []
     for slot in BASE_TIME_SLOTS:
         if slot in booked:
             continue
         hour, minute = map(int, slot.split(":"))
-        slot_dt = datetime(now.year, now.month, now.day, hour, minute)
+        slot_dt = base_day + timedelta(hours=hour, minutes=minute)
         if slot_dt >= min_allowed_dt:
             valid_slots.append(slot)
 

@@ -9,13 +9,14 @@ from aiogram.types import Message, CallbackQuery, BufferedInputFile, InlineKeybo
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter, TelegramForbiddenError
 
+import config
 from config import ADMIN_IDS
 from states.admin import AdminState
 from database import db
 from services import booking_service as bs
 from services import health_monitor
 from services import yclients_api
-from services.scheduler import scheduler, remove_appointment_reminders
+from services.scheduler import scheduler, remove_appointment_reminders, deliver_channel_notification
 from sync_yclients import run_yclients_sync, is_sync_running
 from keyboards.default import get_main_keyboard, get_admin_chat_kb, MAIN_MENU_BUTTONS
 from keyboards import inline as ikb
@@ -614,6 +615,14 @@ async def open_client_chat_for_admin(target_message: Message, state: FSMContext,
         "──────────────"
     ]
 
+    footer_lines = [
+        "──────────────",
+        "✨ <b>Прямое подключение к диалогу</b>\n"
+        "Отправленные вами сообщения и фотографии поступают клиенту в личные сообщения бота.\n"
+        "Для завершения нажмите <b>«🚪 Выйти из диалога»</b>.",
+    ]
+    footer_reserve_u16 = db._utf16_len("\n".join(footer_lines)) + 4
+
     photos_to_duplicate = []
 
     if not messages:
@@ -629,17 +638,11 @@ async def open_client_chat_for_admin(target_message: Message, state: FSMContext,
                 if m["sender"] == "client":
                     photos_to_duplicate.append((m["photo_id"], m["text"] or "", time_short))
             msg_blocks.append(f"<b>{role}</b> <i>({time_short})</i>:\n{content}\n")
-        footer_reserve = 320
-        while msg_blocks and len("\n".join(history_lines + msg_blocks)) + footer_reserve > 4096:
+        while msg_blocks and db._utf16_len("\n".join(history_lines + msg_blocks)) + footer_reserve_u16 > 4096:
             msg_blocks.pop(0)
         history_lines.extend(msg_blocks)
 
-    history_lines.append("──────────────")
-    history_lines.append(
-        "✨ <b>Прямое подключение к диалогу</b>\n"
-        "Отправленные вами сообщения и фотографии поступают клиенту в личные сообщения бота.\n"
-        "Для завершения нажмите <b>«🚪 Выйти из диалога»</b>."
-    )
+    history_lines.extend(footer_lines)
 
     await state.set_state(AdminState.chatting_with_client)
     await state.update_data(
@@ -649,16 +652,24 @@ async def open_client_chat_for_admin(target_message: Message, state: FSMContext,
         active_branch_id=thread["branch_id"]
     )
 
-    await target_message.answer(
-        "\n".join(history_lines),
-        reply_markup=get_admin_chat_kb(),
-        parse_mode="HTML"
-    )
+    chat_html = health_monitor.clip_html_report("\n".join(history_lines), 4096)
+    try:
+        await target_message.answer(
+            chat_html,
+            reply_markup=get_admin_chat_kb(),
+            parse_mode="HTML"
+        )
+    except TelegramBadRequest:
+        plain_fallback = db._clip_utf16(html.unescape(re.sub(r"<[^>]+>", "", chat_html)), 4096)
+        await target_message.answer(
+            plain_fallback,
+            reply_markup=get_admin_chat_kb(),
+        )
 
     for ph_id, ph_caption, ph_time in photos_to_duplicate[-3:]:
         try:
             cap = f"🖼 Изображение от клиента ({ph_time}):\n{ph_caption}" if ph_caption else f"🖼 Изображение от клиента ({ph_time})"
-            await target_message.answer_photo(photo=ph_id, caption=cap[:1024])
+            await target_message.answer_photo(photo=ph_id, caption=db._clip_utf16(cap, 1024))
         except Exception:
             pass
 
@@ -1433,24 +1444,40 @@ async def cb_admin_cancel_app(call: CallbackQuery, state: FSMContext | None = No
         yc_deleted = False
 
     tg_id = app.get("telegram_id")
-    if tg_id and int(tg_id) > 0:
+    phone = app.get("client_phone") or app.get("phone")
+    if (tg_id and int(tg_id) > 0) or phone:
         formatted_date = date.fromisoformat(app["visit_date"]).strftime("%d.%m.%Y")
-        cancel_notice = (
-            f"✨ **Уведомление от студии Sahar&Vosk**\n"
-            f"──────────────\n"
-            f"Ваш визит №{app_id} на {formatted_date} в {app['visit_time']} "
-            f"({escape_md(app['service_title'])}) был отменён администратором студии.\n\n"
-            "Будем рады подобрать для вас другое удобное время онлайн или по телефону."
+        display_time = db.normalize_time_str(app.get("visit_time"))
+        client_name = str(app.get("client_name") or "Гость").strip() or "Гость"
+        branch = bs.get_branches().get(app["branch_id"], {})
+        address = branch.get("address", app["branch_title"])
+        await deliver_channel_notification(
+            call.bot,
+            telegram_id=tg_id,
+            phone=phone,
+            tg_step_key="webhook_record_cancelled",
+            tg_kwargs={
+                "branch_title": escape_md(app["branch_title"]),
+                "visit_date": formatted_date,
+                "visit_time": display_time,
+                "master_name": escape_md(app.get("master_name") or "Специалист"),
+                "client_name": escape_md(client_name),
+                "service_title": escape_md(app.get("service_title") or "Услуга"),
+                "address": escape_md(address),
+            },
+            max_step_key="max_record_cancelled",
+            max_kwargs={
+                "client_name": client_name,
+                "branch_title": app["branch_title"],
+                "visit_date": formatted_date,
+                "visit_time": display_time,
+                "master_name": app.get("master_name") or "Специалист",
+                "service_title": app.get("service_title") or "Услуга",
+                "address": address,
+            },
+            allow_max=bool(getattr(config, "MAX_INSTANT_NOTIFY", True)),
+            context_label=f"отмена администратором записи #{app_id}",
         )
-        try:
-            await call.bot.send_message(chat_id=int(tg_id), text=cancel_notice, parse_mode="Markdown")
-        except TelegramBadRequest:
-            try:
-                await call.bot.send_message(chat_id=int(tg_id), text=cancel_notice.replace("**", ""))
-            except Exception as e:
-                logging.warning(f"Не удалось доставить уведомление об отмене гостю {tg_id}: {e}")
-        except Exception as e:
-            logging.warning(f"Не удалось доставить уведомление об отмене гостю {tg_id}: {e}")
 
     if yc_deleted:
         await call.answer(f"Запись №{app_id} отменена в боте и в YCLIENTS.", show_alert=True)

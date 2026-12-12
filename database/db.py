@@ -1,4 +1,6 @@
+import asyncio
 import re
+import time
 import aiosqlite
 from contextlib import asynccontextmanager
 from datetime import datetime, date, timedelta, timezone
@@ -9,6 +11,81 @@ from services import booking_service as bs
 
 DB_NAME = "saharvosk.db"
 MSK_TZ = timezone(timedelta(hours=3))
+
+
+class PhoneAlreadyLinkedError(ValueError):
+    """Исключение при попытке привязать номер, уже занятый другим Telegram-профилем."""
+
+
+_yc_record_locks: dict[str, asyncio.Lock] = {}
+_yc_record_waiters: dict[str, int] = {}
+_in_flight_yc_records: dict[str, tuple[asyncio.Event, float]] = {}
+_IN_FLIGHT_YC_TTL_SEC = 60.0
+
+
+def _prune_stale_in_flight_yc_records(now_mono: float | None = None) -> None:
+    cur = time.monotonic() if now_mono is None else now_mono
+    stale = [k for k, (_, ts) in _in_flight_yc_records.items() if (cur - ts) > _IN_FLIGHT_YC_TTL_SEC]
+    for k in stale:
+        entry = _in_flight_yc_records.pop(k, None)
+        if entry:
+            entry[0].set()
+
+
+def begin_yc_record_creation(yclients_record_id: str | int | None) -> None:
+    """Регистрирует yclients_record_id до завершения создания записи и записи в БД."""
+    if not yclients_record_id:
+        return
+    rec_key = str(yclients_record_id)
+    now_mono = time.monotonic()
+    _prune_stale_in_flight_yc_records(now_mono)
+    if rec_key not in _in_flight_yc_records:
+        _in_flight_yc_records[rec_key] = (asyncio.Event(), now_mono)
+
+
+def end_yc_record_creation(yclients_record_id: str | int | None) -> None:
+    """Снимает пометку in-flight для yclients_record_id и будит ожидающий вебхук."""
+    if not yclients_record_id:
+        return
+    entry = _in_flight_yc_records.pop(str(yclients_record_id), None)
+    if entry is not None:
+        entry[0].set()
+
+
+async def wait_for_yc_record_creation(yclients_record_id: str | int | None, timeout: float = 15.0) -> bool:
+    """Если бот прямо сейчас оформляет эту запись YCLIENTS, ждёт завершения сохранения в БД."""
+    if not yclients_record_id:
+        return False
+    rec_key = str(yclients_record_id)
+    _prune_stale_in_flight_yc_records()
+    entry = _in_flight_yc_records.get(rec_key)
+    if entry is None:
+        return False
+    ev, ts = entry
+    remaining = max(0.0, min(timeout, _IN_FLIGHT_YC_TTL_SEC - (time.monotonic() - ts)))
+    if remaining <= 0 or ev.is_set():
+        return True
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=remaining)
+    except asyncio.TimeoutError:
+        pass
+    return True
+
+
+@asynccontextmanager
+async def hold_yc_record_lock(yclients_record_id: str | int):
+    """Общий per-record lock для координации finalize_booking и обработчика вебхуков."""
+    lock_key = f"wh_{yclients_record_id}"
+    lock = _yc_record_locks.setdefault(lock_key, asyncio.Lock())
+    _yc_record_waiters[lock_key] = _yc_record_waiters.get(lock_key, 0) + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        _yc_record_waiters[lock_key] = max(0, _yc_record_waiters.get(lock_key, 1) - 1)
+        if _yc_record_waiters.get(lock_key, 0) <= 0:
+            _yc_record_waiters.pop(lock_key, None)
+            _yc_record_locks.pop(lock_key, None)
 
 
 def now_msk() -> datetime:
@@ -39,7 +116,7 @@ def normalize_client_phone(raw: str | None) -> str:
     """
     Приводит телефон к международному формату +7XXXXXXXXXX (из 8999..., 7999...,
     +7 (999) ..., 999...). Для нероссийских международных номеров с '+' и длиной
-    11–15 цифр сохраняет '+<digits>'. Возвращает '' для некорректного номера.
+    11–15 цифр (включая +86..., +81...) сохраняет '+<digits>'. Возвращает '' для некорректного номера.
     """
     if not raw:
         return ""
@@ -47,10 +124,13 @@ def normalize_client_phone(raw: str | None) -> str:
     digits = re.sub(r"\D", "", raw_str)
     if len(digits) < 10:
         return ""
-    if len(digits) == 10:
+    if len(digits) == 10 and not raw_str.startswith("+"):
         return f"+7{digits}"
-    if len(digits) == 11 and digits[0] in ("7", "8"):
-        return f"+7{digits[1:]}"
+    if len(digits) == 11:
+        if digits[0] == "7":
+            return f"+7{digits[1:]}"
+        if digits[0] == "8" and not raw_str.startswith("+"):
+            return f"+7{digits[1:]}"
     if raw_str.startswith("+") and 11 <= len(digits) <= 15:
         return f"+{digits}"
     return f"+7{digits[-10:]}"
@@ -170,8 +250,8 @@ BASE_STEPS = {
         "text": (
             "📱 **Привязка номера телефона · Sahar&Vosk**\n"
             "──────────────\n"
-            "Нажмите кнопку **«📱 Отправить мой номер телефона»** внизу экрана или введите номер текстом (например, `+79991234567`).\n\n"
-            "Мы автоматически подтянем записи, оформленные через администратора или сайт, и включим уведомления в Telegram."
+            "Для защиты ваших записей нажмите кнопку **«📱 Отправить мой номер телефона»** внизу экрана.\n\n"
+            "Мы автоматически подтянем активные записи, оформленные через администратора или сайт, и включим уведомления в Telegram."
         ),
         "hints": "Переменных нет"
     },
@@ -910,6 +990,50 @@ async def _migrate_appointments_nullable_telegram_id(db: aiosqlite.Connection) -
         await db.execute("PRAGMA foreign_keys=ON;")
 
 
+async def _dedup_active_yclients_records(db: aiosqlite.Connection) -> None:
+    """Схлопывает возможные дубликаты активных записей с одинаковым yclients_record_id перед созданием UNIQUE INDEX."""
+    cur_dups = await db.execute("""
+        SELECT yclients_record_id
+        FROM appointments
+        WHERE yclients_record_id IS NOT NULL AND status = 'active'
+        GROUP BY yclients_record_id
+        HAVING COUNT(*) > 1
+    """)
+    dup_keys = [r[0] for r in await cur_dups.fetchall() if r and r[0] is not None]
+    for yc_id in dup_keys:
+        cur_rows = await db.execute("""
+            SELECT id, telegram_id, confirmed, rem_24h_sent, rem_1h_sent,
+                   created_notify_sent, completed_notify_sent, client_phone, phone
+            FROM appointments
+            WHERE yclients_record_id = ? AND status = 'active'
+            ORDER BY CASE WHEN telegram_id IS NOT NULL AND telegram_id > 0 THEN 0 ELSE 1 END ASC, id ASC
+        """, (yc_id,))
+        rows = await cur_rows.fetchall()
+        if len(rows) <= 1:
+            continue
+        keep_id = int(rows[0][0])
+        merged_confirmed = max(int(r[2] or 0) for r in rows)
+        merged_24h = max(int(r[3] or 0) for r in rows)
+        merged_1h = max(int(r[4] or 0) for r in rows)
+        merged_created = max(int(r[5] or 0) for r in rows)
+        merged_completed = max(int(r[6] or 0) for r in rows)
+        best_cp = next((r[7] for r in rows if r[7]), rows[0][7])
+        best_phone = next((r[8] for r in rows if r[8]), rows[0][8])
+        await db.execute("""
+            UPDATE appointments
+            SET confirmed = ?, rem_24h_sent = ?, rem_1h_sent = ?,
+                created_notify_sent = ?, completed_notify_sent = ?,
+                client_phone = COALESCE(NULLIF(client_phone, ''), ?),
+                phone = COALESCE(NULLIF(phone, ''), ?)
+            WHERE id = ?
+        """, (
+            merged_confirmed, merged_24h, merged_1h,
+            merged_created, merged_completed, best_cp, best_phone, keep_id,
+        ))
+        loser_ids = [(int(r[0]),) for r in rows[1:]]
+        await db.executemany("DELETE FROM appointments WHERE id = ?", loser_ids)
+
+
 async def init_db():
     global DEFAULT_STEPS
     DEFAULT_STEPS = build_all_default_steps()
@@ -1006,6 +1130,15 @@ async def init_db():
             await db.execute("CREATE INDEX IF NOT EXISTS idx_appointments_yclients_record_id ON appointments(yclients_record_id);")
         except Exception:
             pass
+        await _dedup_active_yclients_records(db)
+        try:
+            await db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_active_yclients_uniq "
+                "ON appointments(yclients_record_id) "
+                "WHERE yclients_record_id IS NOT NULL AND status = 'active';"
+            )
+        except Exception:
+            pass
         try:
             await db.execute("CREATE INDEX IF NOT EXISTS idx_appointments_client_phone ON appointments(client_phone);")
         except Exception:
@@ -1060,6 +1193,35 @@ async def init_db():
                 created_at TEXT
             )
         """)
+        try:
+            cur_rev_dups = await db.execute("""
+                SELECT appointment_id
+                FROM reviews
+                WHERE appointment_id IS NOT NULL
+                GROUP BY appointment_id
+                HAVING COUNT(*) > 1
+            """)
+            dup_app_ids = [r[0] for r in await cur_rev_dups.fetchall() if r and r[0] is not None]
+            for rev_app_id in dup_app_ids:
+                cur_rev_rows = await db.execute("""
+                    SELECT id
+                    FROM reviews
+                    WHERE appointment_id = ?
+                    ORDER BY CASE WHEN feedback_text IS NOT NULL AND feedback_text != '' THEN 0 ELSE 1 END ASC, id ASC
+                """, (rev_app_id,))
+                rev_rows = await cur_rev_rows.fetchall()
+                if len(rev_rows) > 1:
+                    loser_rev_ids = [(int(r[0]),) for r in rev_rows[1:]]
+                    await db.executemany("DELETE FROM reviews WHERE id = ?", loser_rev_ids)
+        except Exception:
+            pass
+        try:
+            await db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_appointment_uniq "
+                "ON reviews(appointment_id) WHERE appointment_id IS NOT NULL;"
+            )
+        except Exception:
+            pass
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS repeat_settings (
@@ -1112,7 +1274,7 @@ async def init_db():
             )
         """)
 
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_apps_user_status ON appointments(telegram_id, status);")
+        await db.execute("DROP INDEX IF EXISTS idx_apps_user_status;")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_apps_branch_date ON appointments(branch_id, visit_date, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_sup_msg_user ON support_messages(telegram_id);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_sup_threads_unread ON support_threads(has_unread);")
@@ -1147,6 +1309,13 @@ async def init_db():
             SET custom_text = REPLACE(custom_text, '{total_price} ₽', '{total_price}')
             WHERE custom_text LIKE '%{total_price} ₽%'
         """)
+
+        await db.execute("""
+            UPDATE step_content
+            SET custom_text = ?
+            WHERE step_key = 'link_phone_prompt'
+              AND custom_text LIKE '%или введите номер текстом%'
+        """, (DEFAULT_STEPS["link_phone_prompt"]["text"],))
 
         cur_steps = await db.execute("SELECT step_key, custom_text FROM step_content WHERE custom_text IS NOT NULL")
         rows_steps = await cur_steps.fetchall()
@@ -1206,17 +1375,21 @@ async def save_review(
     service_title: str,
     rating: int,
     feedback_text: str = ""
-) -> int:
+) -> int | None:
     now_str = now_msk().strftime("%Y-%m-%d %H:%M:%S")
     async with _connect() as db:
-        cur = await db.execute("""
-            INSERT INTO reviews (
-                appointment_id, telegram_id, branch_id,
-                master_name, service_title, rating, feedback_text, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (appointment_id, telegram_id, branch_id, master_name, service_title, rating, feedback_text, now_str))
-        await db.commit()
-        return cur.lastrowid
+        try:
+            cur = await db.execute("""
+                INSERT INTO reviews (
+                    appointment_id, telegram_id, branch_id,
+                    master_name, service_title, rating, feedback_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (appointment_id, telegram_id, branch_id, master_name, service_title, rating, feedback_text, now_str))
+            await db.commit()
+            return cur.lastrowid
+        except aiosqlite.IntegrityError:
+            await db.rollback()
+            return None
 
 
 async def update_review_feedback(review_id: int, feedback_text: str):
@@ -1277,6 +1450,18 @@ async def link_user_phone_and_appointments(
     now = now_msk().isoformat(timespec="seconds")
 
     async with _connect() as db:
+        cur_conflict = await db.execute(
+            "SELECT telegram_id, phone FROM users WHERE telegram_id != ? AND phone IS NOT NULL AND phone != ''",
+            (telegram_id,),
+        )
+        for _, other_phone in await cur_conflict.fetchall():
+            other_digits = re.sub(r"\D", "", str(other_phone or ""))
+            if len(other_digits) >= 10 and other_digits[-10:] == target_last10:
+                raise PhoneAlreadyLinkedError(
+                    "Этот номер телефона уже привязан к другому Telegram-аккаунту. "
+                    "Пожалуйста, напишите администратору через «💬 Связаться с администратором», чтобы помочь с привязкой."
+                )
+
         await db.execute("""
             INSERT INTO users (telegram_id, username, first_name, phone, created_at)
             VALUES (?, ?, ?, ?, ?)
@@ -1711,24 +1896,62 @@ def normalize_time_str(time_val: str | None) -> str:
     return time_val
 
 
+def _parse_visit_dt_naive(visit_date: str | None, visit_time: str | None) -> datetime | None:
+    vdate = str(visit_date or "").strip()
+    if not vdate:
+        return None
+    norm_time = normalize_time_str(visit_time)
+    if norm_time == "24:00":
+        try:
+            d = date.fromisoformat(vdate) + timedelta(days=1)
+            return datetime(d.year, d.month, d.day, 0, 0, 0)
+        except ValueError:
+            return None
+    try:
+        return datetime.fromisoformat(f"{vdate}T{norm_time}:00")
+    except ValueError:
+        return None
+
+
 async def _archive_past_appointments(db: aiosqlite.Connection):
     now = now_msk()
+    if now.tzinfo is not None:
+        now = now.astimezone(MSK_TZ).replace(tzinfo=None)
     today_str = now.date().isoformat()
-    time_str = now.strftime("%H:%M")
-    await db.execute("""
-        UPDATE appointments
-        SET status = 'completed'
-        WHERE status = 'active'
-          AND (visit_date < ? OR (visit_date = ? AND substr('0' || visit_time, -5) < ?))
-    """, (today_str, today_str, time_str))
-    await db.commit()
+    cur = await db.execute("""
+        SELECT id, visit_date, visit_time, duration
+        FROM appointments
+        WHERE status = 'active' AND visit_date <= ?
+    """, (today_str,))
+    rows = await cur.fetchall()
+    expired_ids: list[tuple[int]] = []
+    for app_id, vdate, vtime, raw_dur in rows:
+        visit_dt = _parse_visit_dt_naive(vdate, vtime)
+        if not visit_dt:
+            continue
+        try:
+            dur = int(raw_dur or 30)
+        except (ValueError, TypeError):
+            dur = 30
+        if dur <= 0:
+            dur = 30
+        if (visit_dt + timedelta(minutes=dur)) < now:
+            expired_ids.append((int(app_id),))
+    if expired_ids:
+        await db.executemany(
+            "UPDATE appointments SET status = 'completed' WHERE id = ? AND status = 'active'",
+            expired_ids,
+        )
+        await db.commit()
 
 
 async def reschedule_and_create_appointment(old_app_id: int | None, telegram_id: int | None, new_data: dict) -> int:
     now = now_msk().isoformat(timespec="seconds")
     duration = int(new_data.get("duration", 30) or 30)
     norm_time = normalize_time_str(new_data.get("visit_time"))
-    yc_rec_id = str(new_data["yclients_record_id"]) if new_data.get("yclients_record_id") is not None else None
+    raw_yc = new_data.get("yclients_record_id")
+    yc_rec_str = str(raw_yc).strip() if raw_yc is not None else ""
+    yc_rec_id = yc_rec_str if (yc_rec_str and yc_rec_str != "mock_record_id") else None
     raw_phone = new_data.get("client_phone") or new_data.get("phone")
     client_phone = normalize_client_phone(raw_phone) or None
     raw_tg = new_data.get("telegram_id", telegram_id)
@@ -1892,13 +2115,35 @@ async def cancel_appointment(appointment_id: int, telegram_id: int) -> bool:
 
 
 async def admin_cancel_appointment(appointment_id: int) -> dict | None:
-    app = await get_appointment_by_id(appointment_id)
-    if not app or app["status"] == "cancelled":
-        return None
+    """Атомарно переводит активную запись в 'cancelled', предотвращая гонку при двойном нажатии."""
     async with _connect() as db:
-        await db.execute("UPDATE appointments SET status = 'cancelled' WHERE id = ?", (appointment_id,))
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,))
+        row = await cur.fetchone()
+        if not row or row["status"] != "active":
+            return None
+        upd = await db.execute(
+            "UPDATE appointments SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+            (appointment_id,),
+        )
         await db.commit()
-    return app
+        if upd.rowcount <= 0:
+            return None
+        return dict(row)
+
+
+async def mark_noshow_cancelled(appointment_id: int) -> bool:
+    """Закрывает недавно завершённую без уведомления запись-неявку в статус 'cancelled'."""
+    async with _connect() as db:
+        upd = await db.execute("""
+            UPDATE appointments
+            SET status = 'cancelled'
+            WHERE id = ?
+              AND status IN ('active', 'completed')
+              AND COALESCE(completed_notify_sent, 0) = 0
+        """, (appointment_id,))
+        await db.commit()
+        return upd.rowcount > 0
 
 
 async def claim_appointment_reminder(appointment_id: int, kind: str) -> bool:
@@ -1938,6 +2183,39 @@ async def claim_appointment_completed_notify(appointment_id: int) -> bool:
         """, (appointment_id,))
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def release_appointment_reminder(appointment_id: int, kind: str) -> None:
+    """Откатывает флаг напоминания ('24h' или '1h'), если доставка не удалась ни в одном канале."""
+    col = "rem_24h_sent" if kind == "24h" else ("rem_1h_sent" if kind == "1h" else None)
+    if not col:
+        raise ValueError(f"Unsupported reminder kind: {kind}")
+    async with _connect() as db:
+        await db.execute(
+            f"UPDATE appointments SET {col} = 0 WHERE id = ? AND status = 'active'",
+            (appointment_id,),
+        )
+        await db.commit()
+
+
+async def release_appointment_created_notify(appointment_id: int) -> None:
+    """Откатывает created_notify_sent при полном сбое доставки по всем каналам."""
+    async with _connect() as db:
+        await db.execute(
+            "UPDATE appointments SET created_notify_sent = 0 WHERE id = ? AND status = 'active'",
+            (appointment_id,),
+        )
+        await db.commit()
+
+
+async def release_appointment_completed_notify(appointment_id: int) -> None:
+    """Откатывает completed_notify_sent при полном сбое доставки по всем каналам."""
+    async with _connect() as db:
+        await db.execute(
+            "UPDATE appointments SET completed_notify_sent = 0 WHERE id = ? AND status IN ('active', 'completed')",
+            (appointment_id,),
+        )
+        await db.commit()
 
 
 async def mark_appointment_completed(appointment_id: int, mark_notify_sent: bool = False) -> None:

@@ -2,6 +2,7 @@ import logging
 import asyncio
 from datetime import datetime, date, timedelta, timezone
 import aiohttp
+from database import db
 from config import (
     USE_YCLIENTS_API,
     YCLIENTS_PARTNER_TOKEN,
@@ -276,23 +277,25 @@ async def _fetch_available_times_raw(
                 t = item.get("time") if isinstance(item, dict) else str(item)
                 if t and ":" in t:
                     parts = t.split(":")[:2]
-                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                        slots.append(f"{int(parts[0]):02d}:{int(parts[1]):02d}")
+                    p0, p1 = parts[0].strip(), parts[1].strip()
+                    if len(parts) == 2 and p0.isdigit() and p1.isdigit():
+                        h_val, m_val = int(p0), int(p1)
+                        if 0 <= h_val <= 24 and 0 <= m_val < 60 and not (h_val == 24 and m_val > 0):
+                            slots.append(f"{h_val:02d}:{m_val:02d}")
 
             now = now_msk()
             target_date = date.fromisoformat(date_str)
             if target_date < now.date():
                 return []
-            if target_date == now.date():
-                min_dt = now + timedelta(minutes=30)
-                filtered = []
-                for s in slots:
-                    h, m = map(int, s.split(":"))
-                    if datetime(now.year, now.month, now.day, h, m) >= min_dt:
-                        filtered.append(s)
-                return filtered
-
-            return slots
+            min_dt = now + timedelta(minutes=30)
+            base_day = datetime(target_date.year, target_date.month, target_date.day)
+            filtered = []
+            for s in slots:
+                h, m = map(int, s.split(":"))
+                slot_dt = base_day + timedelta(hours=h, minutes=m)
+                if slot_dt >= min_dt:
+                    filtered.append(s)
+            return filtered
         elif status == 429:
             logging.warning(f"YCLIENTS book_times: 429 Too Many Requests (company={company_id})")
         elif status in (500, 502, 503, 504):
@@ -491,9 +494,14 @@ async def create_yclients_record(data: dict) -> tuple[str | None, str | None, st
                         if not raw_rec_id:
                             return None, "Сервер расписания не вернул номер записи.", None
                         rec_id = str(raw_rec_id)
+                        db.begin_yc_record_creation(rec_id)
                         assigned_staff = str(rec_obj.get("staff_id")) if rec_obj.get("staff_id") else None
                         if not assigned_staff and data["master_id"] == "any":
-                            assigned_staff = await fetch_record_assigned_staff_id(data["branch_id"], rec_id)
+                            try:
+                                assigned_staff = await fetch_record_assigned_staff_id(data["branch_id"], rec_id)
+                            except BaseException:
+                                db.end_yc_record_creation(rec_id)
+                                raise
                         logging.info(f"Запись #{rec_id} успешно создана в YCLIENTS ({data['branch_id']})")
                         return rec_id, None, assigned_staff
 
@@ -539,6 +547,28 @@ async def delete_yclients_record(branch_id: str, yclients_record_id: str | None)
         logging.error(f"Ошибка при отмене записи в YCLIENTS: {e}")
 
     return False
+
+
+def _parse_yc_datetime_msk(rec_dt_raw: str) -> datetime | None:
+    """Разбирает datetime из ответа YCLIENTS и переводит в Europe/Moscow без tzinfo."""
+    s = (rec_dt_raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            return dt.astimezone(MSK_TZ).replace(tzinfo=None)
+        return dt
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[:19], fmt)
+        except ValueError:
+            continue
+    return None
 
 
 async def confirm_yclients_record(
@@ -588,14 +618,23 @@ async def confirm_yclients_record(
             if data.get("deleted") is True or data.get("attendance") == -1 or data.get("visit_attendance") == -1:
                 return "cancelled", f"Запись #{yclients_record_id} удалена или отменена в журнале YCLIENTS."
 
-            # Проверка переноса даты или времени
-            rec_dt = str(data.get("datetime") or "")
-            if expected_date and expected_date not in rec_dt:
-                return "rescheduled", f"Дата записи #{yclients_record_id} изменена в YCLIENTS ({rec_dt})."
-            if expected_time:
-                norm_time = expected_time.zfill(5)
-                if norm_time not in rec_dt and expected_time not in rec_dt:
+            # Проверка переноса даты или времени (с приведением к MSK)
+            rec_dt = str(data.get("datetime") or "").strip()
+            parsed_msk = _parse_yc_datetime_msk(rec_dt)
+            if parsed_msk is not None:
+                rec_date_str = parsed_msk.strftime("%Y-%m-%d")
+                rec_time_str = parsed_msk.strftime("%H:%M")
+                if expected_date and expected_date != rec_date_str:
+                    return "rescheduled", f"Дата записи #{yclients_record_id} изменена в YCLIENTS ({rec_dt})."
+                if expected_time and db.normalize_time_str(expected_time) != rec_time_str:
                     return "rescheduled", f"Время записи #{yclients_record_id} изменено в YCLIENTS ({rec_dt})."
+            else:
+                if expected_date and expected_date not in rec_dt:
+                    return "rescheduled", f"Дата записи #{yclients_record_id} изменена в YCLIENTS ({rec_dt})."
+                if expected_time:
+                    norm_time = expected_time.zfill(5)
+                    if norm_time not in rec_dt and expected_time not in rec_dt:
+                        return "rescheduled", f"Время записи #{yclients_record_id} изменено в YCLIENTS ({rec_dt})."
         else:
             logging.warning(f"YCLIENTS GET record #{yclients_record_id} статус {status}")
             return "api_error", f"Ошибка YCLIENTS ({status})"
